@@ -73,7 +73,7 @@ class Site:
             connection.close()
 
     def theme(self):
-        return self.collector.config["ui"]["theme"]
+        return self.collector.config["ui"]["start_page"]
 
     def __enter__(self):
         return self
@@ -83,7 +83,7 @@ class Site:
 
 
 def _theme(name, **more):
-    return {"ui": {"theme": name}, **more}
+    return {"ui": {"start_page": name}, **more}
 
 
 def test_service_routes():
@@ -134,7 +134,7 @@ def test_service_hidden_request():
         key = guard.new_key()
         site.access.set_key_hash(guard.hash_key(key))
         site.ask("POST", "/api/unlock", {"key": key})
-        inner = json.dumps(_theme("bambu"))
+        inner = json.dumps(_theme("performance"))
         host = f"127.0.0.1:{site.port}"
         # Even a browser that is unlocked must not carry it: the cookie is there.
         hidden = (f"PUT /api/config HTTP/1.1\r\nHost: {host}\r\nCookie: {site.cookie}\r\n"
@@ -157,35 +157,35 @@ def test_service_hidden_request():
                     while chunk := raw.recv(65536):
                         answer += chunk
             check(f"{name}: one answer only", answer.count(b"HTTP/1.1 "), 1)
-            check(f"{name}: nothing changed", site.theme(), "midnight")
+            check(f"{name}: nothing changed", site.theme(), "overview")
         for name, headers in (("another origin", {"Origin": "http://evil.example"}),
                               ("another site", {"Sec-Fetch-Site": "cross-site"}),
                               ("plain text", {"Content-Type": "text/plain"})):
-            check(f"{name} refused", site.ask("PUT", "/api/config", _theme("bambu"), headers)[0], 403)
+            check(f"{name} refused", site.ask("PUT", "/api/config", _theme("performance"), headers)[0], 403)
         check("another host name refused",
-              site.ask("PUT", "/api/config", _theme("bambu"), {"Host": "evil.example"})[0], 421)
-        check("nothing changed", site.theme(), "midnight")
-        check("the page itself may", (site.ask("PUT", "/api/config", _theme("bambu"),
-                                               {"Origin": f"http://{host}"})[0], site.theme()), (200, "bambu"))
+              site.ask("PUT", "/api/config", _theme("performance"), {"Host": "evil.example"})[0], 421)
+        check("nothing changed", site.theme(), "overview")
+        check("the page itself may", (site.ask("PUT", "/api/config", _theme("performance"),
+                                               {"Origin": f"http://{host}"})[0], site.theme()), (200, "performance"))
 
 
 def test_service_keys():
     print("http: who may change something (R5)")
     with folder() as tmp, Site(tmp, state=tmp) as site:
-        status, body = site.ask("PUT", "/api/config", _theme("nord"))
+        status, body = site.ask("PUT", "/api/config", _theme("temps"))
         check("from 127.0.0.1 without a key: refused", (status, "rackdash key --new" in body["error"]),
               (403, True))
         key, screen = guard.new_key(), guard.new_key()
         site.access.set_key_hash(guard.hash_key(key))
         check("a new key counts at once; without it: refused",
-              site.ask("PUT", "/api/config", _theme("nord"))[0], 401)
+              site.ask("PUT", "/api/config", _theme("temps"))[0], 401)
         for method, path in (("POST", "/api/fan/1"), ("POST", "/api/refresh"), ("PUT", "/api/config")):
             check(f"{method} {path} needs it", site.ask(method, path, {})[0], 401)
         # What a reverse proxy on this device adds changes nothing.
-        check("a forwarded address is no help", site.ask("PUT", "/api/config", _theme("nord"),
+        check("a forwarded address is no help", site.ask("PUT", "/api/config", _theme("temps"),
               {"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"})[0], 401)
-        check("with the key", (site.ask("PUT", "/api/config", _theme("nord"), key=key)[0], site.theme()),
-              (200, "nord"))
+        check("with the key", (site.ask("PUT", "/api/config", _theme("temps"), key=key)[0], site.theme()),
+              (200, "temps"))
 
         site.access.set_kiosk_hash(guard.hash_key(screen))
         check("the screen unlocks with its own key",
@@ -193,21 +193,21 @@ def test_service_keys():
         cookie = site.headers["Set-Cookie"]
         check("for a long time and only for this page",
               all(part in cookie for part in ("HttpOnly", "SameSite=Strict", "Max-Age=")))
-        check("its change works", (site.ask("PUT", "/api/config", _theme("ice"))[0], site.theme()), (200, "ice"))
+        check("its change works", (site.ask("PUT", "/api/config", _theme("proxmox"))[0], site.theme()), (200, "proxmox"))
         check("the page knows", site.ask("GET", "/api/state")[1]["access"]["locked"], False)
         site.stop()
         site.start()
         site.cookie = site.cookie.replace(site.cookie.split("=")[0],
                                           site.server.guard.access.cookie)
         check("a restart of the program does not lock the screen",
-              site.ask("PUT", "/api/config", _theme("ember"))[0], 200)
+              site.ask("PUT", "/api/config", _theme("vms"))[0], 200)
         site.access.set_kiosk_hash(None)
-        check("withdrawing the key ends its session", site.ask("PUT", "/api/config", _theme("nord"))[0], 401)
-        check("nothing changed", site.theme(), "ember")
+        check("withdrawing the key ends its session", site.ask("PUT", "/api/config", _theme("temps"))[0], 401)
+        check("nothing changed", site.theme(), "vms")
         check("and the key no longer unlocks", site.ask("POST", "/api/unlock", {"key": screen})[0], 401)
         check("the other key still does", site.ask("POST", "/api/unlock", {"key": key})[0], 200)
         site.ask("POST", "/api/lock", {})
-        check("locked again", site.ask("PUT", "/api/config", _theme("nord"))[0], 401)
+        check("locked again", site.ask("PUT", "/api/config", _theme("temps"))[0], 401)
         for _ in range(8):
             last = site.ask("POST", "/api/unlock", {"key": "wrong"})[0]
         check("guessing is slowed down", last, 429)
@@ -220,11 +220,11 @@ def test_service_saving():
         site.access.set_key_hash(guard.hash_key(key))
         put = lambda body: site.ask("PUT", "/api/config", body, key=key)
         first = site.ask("GET", "/api/state")[1]["config"]["revision"]
-        status, saved = put(_theme("nord", revision=first))
+        status, saved = put(_theme("temps", revision=first))
         check("saved with a new revision", (status, saved["revision"] != first), (200, True))
-        status, answer = put(_theme("ice", revision=first))
+        status, answer = put(_theme("proxmox", revision=first))
         check("an older revision: refused, with the present settings",
-              (status, answer["config"]["ui"]["theme"], site.theme()), (409, "nord", "nord"))
+              (status, answer["config"]["ui"]["start_page"], site.theme()), (409, "temps", "temps"))
         check("the screen setting is kept", put({"ui": {"wake_on_fault": False}})[1]["ui"]["wake_on_fault"],
               False)
         from rackdash import files
@@ -234,11 +234,11 @@ def test_service_saving():
             raise OSError(28, "No space left on device")
         files.write_private = full
         try:
-            status, answer = put(_theme("ice"))
+            status, answer = put(_theme("proxmox"))
         finally:
             files.write_private = real
         check("a full disk is said", (status, "No space left" in answer["error"], site.theme()),
-              (507, True, "nord"))
+              (507, True, "temps"))
 
 
 def test_service_health():

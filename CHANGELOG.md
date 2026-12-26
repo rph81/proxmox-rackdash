@@ -5,7 +5,7 @@ This project follows [semantic versioning](https://semver.org/).
 
 ## [2.0.0]
 
-A new back end. The pages look as before; what they show can now be relied on.
+A new back end and a new interface. What the pages show can now be relied on.
 
 ### Changed: please read before updating
 - **Changes need a key.** `sudo rackdash key --new` makes one for phones and
@@ -33,8 +33,21 @@ A new back end. The pages look as before; what they show can now be relied on.
   installed one.
 - systemd restarts the program when it hangs, not only when it ends.
 - `/healthz`, and the commands `rackdash key`, `rackdash pin` and `rackdash --check`.
-- The setting `ui.wake_on_fault`, for the coming screens. The page does not use it yet.
+- A new interface with soft raised surfaces: black, white or
+  automatic, dials, bars and fan columns coloured by their value, and one free
+  accent colour. It also fits a phone.
+- One line for the overall state, with the next steps at a tap.
+- Settings in five tabs that need no scrolling on the panel.
+- A fault wakes the resting screen. In the dark hours it shows only a dim red line
+  (`ui.wake_on_fault`).
 - Tests of the installer, and of the page in a real browser at 1280 x 400.
+
+### Removed
+- The twelve themes, the fifteen backdrops and the corner glow. The accent colour in
+  use is kept, a light theme becomes the white surface, and steps of the dial colours
+  that were changed by hand stay as they are.
+- The settings `theme`, `pattern`, `pattern_strength`, `glow_color`, `series`,
+  `chart_fill`, `animate` and `show_vm_cpu`.
 
 ### Fixed
 - A damaged settings file is never replaced by standard values. It is kept, and the
@@ -366,7 +379,7 @@ Initial release.
 - Per-VM and per-container drill-down with its own dials and hour/day/week
   history, reached by tapping a tile.
 - Twelve global themes, including Bambu (black and yellow) and Flight Deck
-  (the cv.hadife.com palette). A theme sets the palette, accent, both dial
+  (navy, cyan and violet). A theme sets the palette, accent, both dial
   ramps and the chart series colours across every page.
 - Auto-cycle between pages and an idle dim overlay, both optional.
 - `--check` polls both sources once and prints what came back.

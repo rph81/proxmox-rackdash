@@ -72,6 +72,7 @@ class Collector:
         self.settings = Settings(config_path, read_only)
         self.access = AccessFile(path_for(config_path))
 
+        self._started = time.monotonic()
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._threads: list = []
@@ -127,10 +128,10 @@ class Collector:
 
         return [
             pve("node", "Server", self._fetch_node, pve_interval, essential=True),
-            pve("guests", "Guests", self._fetch_guests, SLOW_REFRESH),
+            pve("guests", "Machines", self._fetch_guests, SLOW_REFRESH),
             pve("storage", "Storage", self._fetch_storage, SLOW_REFRESH),
             pve("tasks", "Tasks", self._fetch_tasks, SLOW_REFRESH),
-            pve("network", "Guest network", self._fetch_network, SLOW_REFRESH),
+            pve("network", "Network traffic", self._fetch_network, SLOW_REFRESH),
             pve("history", "Server history", self._fetch_history, RRD_REFRESH),
             pve("disks", "Drives", self._fetch_disks, DISK_REFRESH),
             pve("version", "Proxmox version", self._fetch_version, VERSION_REFRESH),
@@ -500,6 +501,8 @@ class Collector:
         return {
             "version": __version__,
             "time": time.time(),
+            # From the age, so that it stays right when the clock is set later.
+            "started": round(time.time() - (time.monotonic() - self._started), 1),
             "warning": self.settings.warning,
             "status": status,
             "faults": self._faults(status, temps if fan["enabled"] else EMPTY_TEMPS, fan),

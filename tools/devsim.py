@@ -121,15 +121,15 @@ FAN_CHANNELS = [
 ]
 
 SENSOR_CATALOG = [
-    {"id": "cpro:temp1", "label": "Commander Pro · Probe 1", "source": "device"},
-    {"id": "cpro:temp2", "label": "Commander Pro · Probe 2", "source": "device"},
-    {"id": "hwmon:coretemp:temp1", "label": "CPU (Intel) · Package id 0", "source": "host"},
-    {"id": "hwmon:coretemp:temp2", "label": "CPU (Intel) · Core 0", "source": "host"},
-    {"id": "hwmon:acpitz:temp1", "label": "ACPI · temp1", "source": "host"},
-    {"id": "hwmon:nvme:temp1", "label": "NVMe · Composite", "source": "host"},
-    {"id": "arcconf:1:slot1", "label": "Disk · Slot 1 (/dev/sda)", "source": "storage"},
-    {"id": "arcconf:1:slot2", "label": "Disk · Slot 2 (/dev/sdb)", "source": "storage"},
-    {"id": "arcconf:1:max", "label": "Disk · Hottest drive", "source": "storage"},
+    {"id": "cpro:temp1", "label": "Commander Pro · Probe 1", "source": "device", "kind": "other"},
+    {"id": "cpro:temp2", "label": "Commander Pro · Probe 2", "source": "device", "kind": "other"},
+    {"id": "hwmon:coretemp:temp1", "label": "CPU (Intel) · Package id 0", "source": "host", "kind": "processor"},
+    {"id": "hwmon:coretemp:temp2", "label": "CPU (Intel) · Core 0", "source": "host", "kind": "processor"},
+    {"id": "hwmon:acpitz:temp1", "label": "ACPI · temp1", "source": "host", "kind": "other"},
+    {"id": "hwmon:nvme:temp1", "label": "NVMe · Composite", "source": "host", "kind": "nvme"},
+    {"id": "arcconf:1:slot1", "label": "Disk · Slot 1 (/dev/sda)", "source": "storage", "kind": "drive"},
+    {"id": "arcconf:1:slot2", "label": "Disk · Slot 2 (/dev/sdb)", "source": "storage", "kind": "drive"},
+    {"id": "arcconf:1:max", "label": "Disk · Hottest drive", "source": "storage", "kind": "drive"},
 ]
 
 
@@ -636,7 +636,11 @@ class FakeFanctl(BaseHTTPRequestHandler):
             names = {f["index"]: f["name"] for f in FAN_CHANNELS}
             payload.update({
                 "api": SWITCHES["api"], "version": "2.0.0", "loop_age": 0.5, "revision": "devsim",
-                "limits": {},
+                "limits": {
+                    "drive": {"name": "Drives", "warn": 60, "full": 66, "reported": 74},
+                    "processor": {"name": "Processor", "warn": 80, "full": 88, "reported": 100},
+                    "nvme": {"name": "NVMe drives", "warn": 70, "full": 77, "reported": 85},
+                    "other": {"name": "Other sensors", "warn": 75, "full": 85, "reported": None}},
                 "alarms": [{"id": f"fan-{i}-stopped", "level": "bad", "since": since, "fan": i,
                             "text": f"{names[i]} has stopped"}
                            for i, since in sorted(STOPPED_SINCE.items()) if i in names]})

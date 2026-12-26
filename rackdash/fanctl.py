@@ -231,6 +231,19 @@ def shape(state: dict, source: str = "fanctl-selected",
         for sensor_id in fan.get("sensors") or []:
             used_by.setdefault(sensor_id, []).append(name)
 
+    limits = state.get("limits") if isinstance(state.get("limits"), dict) else {}
+    devices = {entry.get("id"): entry.get("kind") for entry in catalog if isinstance(entry, dict)}
+
+    def limit(sensor_id: str, field: str):
+        """What the kind of device behind a sensor reports or is set to."""
+        kind = limits.get(devices.get(sensor_id))
+        value = kind.get(field) if isinstance(kind, dict) else None
+        return value if _is_number(value) else None
+
+    storage = _shape_storage(state)
+    drive_limit = min((d["temperature_threshold"] for d in storage["drives"]
+                       if _is_number(d.get("temperature_threshold"))), default=None)
+
     sensors = []
     for sensor_id in ids:
         value = temps.get(sensor_id)
@@ -240,6 +253,11 @@ def shape(state: dict, source: str = "fanctl-selected",
             "kind": kinds.get(sensor_id, ""),
             "value": value if isinstance(value, (int, float)) else None,
             "fans": used_by.get(sensor_id, []),
+            "device": devices.get(sensor_id) or "",
+            # The temperature the device is built for. Version 1 of the fan
+            # program reports it for the drives only.
+            "limit": limit(sensor_id, "reported")
+                     or (drive_limit if sensor_id.startswith("arcconf:") else None),
         })
 
     fans = []
@@ -259,6 +277,7 @@ def shape(state: dict, source: str = "fanctl-selected",
         two_wire = snapshot.get("two_wire", fan.get("two_wire")) is True
         connected = bool(snapshot.get("connected", hardware.get("connected")))
         until = snapshot.get("until")
+        full = [limit(sid, "full") for sid in fan.get("sensors") or [] if isinstance(sid, str)]
         fans.append({
             "index": index,
             "name": fan.get("name") or f"Fan {index}",
@@ -286,6 +305,8 @@ def shape(state: dict, source: str = "fanctl-selected",
             "min_duty": fan.get("min_duty"),
             "max_duty": fan.get("max_duty"),
             "stop_below": fan.get("stop_below"),
+            # From here on the fan runs at 100 %, whatever its curve says.
+            "full_from": min((v for v in full if v is not None), default=None),
         })
 
     api = api_number(state)
@@ -301,8 +322,8 @@ def shape(state: dict, source: str = "fanctl-selected",
         "fans": fans,
         "count": count_fans(fans),
         "alarms": shape_alarms(state),
-        "limits": state.get("limits") if isinstance(state.get("limits"), dict) else {},
-        "storage": _shape_storage(state),
+        "limits": limits,
+        "storage": storage,
         "nics": shape_nics(state),
     }
 

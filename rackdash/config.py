@@ -23,37 +23,31 @@ from . import files
 
 MAX_FAVORITES = 10
 
-# Colour stops for the arc dials: [percent-of-scale, colour].  The dial colour
-# is interpolated between them, so a value sweeps green -> amber -> orange ->
-# red as it climbs rather than snapping at a threshold.
-# Usage stops are keyed on percent; temperature stops on degrees C, because
-# that is how you actually think about a drive or a CPU package.
-DEFAULT_USAGE_STOPS = [[0, "#3fb950"], [55, "#d29922"], [75, "#db6d28"], [90, "#f85149"]]
-DEFAULT_TEMP_STOPS = [[30, "#3fb950"], [50, "#d29922"], [65, "#db6d28"], [80, "#f85149"]]
+# Colour stops of the dials, bars and columns: [from, colour].  The colour in
+# between is mixed, so a value goes from green through yellow and orange to red
+# as it climbs.  Usage stops are in percent, temperature stops in degrees C.
+DEFAULT_USAGE_STOPS = [[0, "#00cc50"], [55, "#ffc400"], [75, "#ff8800"], [90, "#ff2a1f"]]
+DEFAULT_TEMP_STOPS = [[30, "#00cc50"], [50, "#ffc400"], [65, "#ff8800"], [80, "#ff2a1f"]]
+DEFAULT_ACCENT = "#0a84ff"
+SURFACES = ("dark", "light", "auto")
+
+# The colour steps that came with the twelve themes of version 1.  Who used one
+# of them did not choose these colours one by one, so the new steps replace
+# them; colours that somebody picked are kept.
+THEME_COLOURS_V1 = {tuple(colours.split()) for colours in (
+    "#3fb950 #d29922 #db6d28 #f85149", "#34d399 #22d3ee #8b5cf6 #f472b6",
+    "#a3e635 #facc15 #fb923c #f97316", "#5eead4 #7dd3fc #fcd34d #fb7185",
+    "#4ade80 #c084fc #ff4fd8 #ff2e88", "#00e676 #a5d63f #d4e157 #ff5252",
+    "#a3be8c #ebcb8b #d08770 #bf616a", "#42be65 #f1c21b #ff832b #fa4d56",
+    "#7ac74f #f0a202 #ff8a3d #e4572e", "#4ade80 #facc15 #fb923c #f87171",
+    "#1a7f37 #9a6700 #bc4c00 #cf222e", "#4d7c0f #b45309 #c2410c #b91c1c")}
+LIGHT_THEMES_V1 = ("light", "daylight", "paper")
 
 PAGES = ("overview", "performance", "temps", "vms", "proxmox", "homeassistant", "settings")
 
 # The Temps history picker. Ten hours is the ceiling because that is as far
 # back as the fan app is useful to keep; it has to be configured to retain it.
 TEMPS_RANGES = (300, 900, 1800, 3600, 18000, 36000)
-
-# A theme is a whole palette applied across every page. The CSS carries the
-# background/panel/text colours; the accent, the dial ramps and the chart
-# series colours travel in the config because canvas cannot read CSS custom
-# properties. web/app.js holds the matching definitions.
-THEMES = ("midnight", "deck", "bambu", "nord", "synth", "matrix", "carbon",
-          "ember", "ice", "slate", "daylight", "paper")
-
-DEFAULT_SERIES = ["#4aa3ff", "#3fb950", "#d29922", "#f85149",
-                  "#a371f7", "#39c5cf", "#db6d28", "#db61a2"]
-
-# Background patterns drawn behind the pages. Each is one CSS declaration in
-# web/style.css, drawn in a neutral at low alpha so a single value reads on
-# both dark and light grounds. A pattern is independent of the theme, so
-# switching theme keeps whichever backdrop you picked.
-PATTERNS = ("none", "dots", "grid", "blueprint", "plate", "hatch", "crosshair",
-            "hex", "circuit", "topo", "scan", "carbon", "grain", "glow", "vignette")
-
 
 def default_config() -> dict:
     return {
@@ -95,17 +89,15 @@ def default_config() -> dict:
             "url": "",                     # http://192.0.2.20/home/overview
         },
         "ui": {
-            "theme": "midnight",           # see THEMES
-            "accent": "#4aa3ff",
-            "favorites": [],
-            "series": list(DEFAULT_SERIES),   # chart line colours
-            "dial_color": "threshold",     # threshold | accent
+            "surface": "dark",             # dark | light | auto (as the device)
+            # Everything that does not follow a value: the open page, buttons, curves.
+            "accent": DEFAULT_ACCENT,
+            "favorites": [],               # saved colours
+            "dial_color": "threshold",     # threshold (by value) | accent
             "usage_stops": [list(s) for s in DEFAULT_USAGE_STOPS],
             "temp_stops": [list(s) for s in DEFAULT_TEMP_STOPS],
             "temp_min": 20,                # dial scale for temperature arcs
             "temp_max": 90,
-            "chart_fill": True,
-            "animate": True,
             "start_page": "overview",
             "rotate_seconds": 0,           # >0 cycles pages automatically
             "dim_after": 0,                # >0 dims the screen after N seconds idle
@@ -121,22 +113,15 @@ def default_config() -> dict:
             # A new fault may light the screen while it is resting or asleep.
             "wake_on_fault": True,
             "clock_24h": True,
-            "show_vm_cpu": True,
             "show_pi": True,             # the Pi's own temp/cpu/gpu in the header
             # Header type scale, percent. The panel is ~170 dpi, so what looks
             # right on a laptop is half the physical size in a rack.
             "header_scale": 130,
             "temps_range": 3600,           # seconds; see TEMPS_RANGES
-            # Dials on the Overview page. None means automatic: the four system
-            # dials plus every sensor that drives a fan. A list pins exactly
-            # those ids (cpu, memory, disk, net, or a sensor id), so sensors
-            # added in the fan app only reach the Temps page until picked here.
+            # The six dials of the start page. None means automatic: the four of
+            # the server and the first sensors that drive a fan. A list pins
+            # exactly those ids (cpu, memory, disk, net, or a sensor id).
             "overview_dials": None,
-            "pattern": "none",             # see PATTERNS
-            "pattern_strength": 100,       # percent, 0 turns the backdrop off
-            # Blank means "follow the accent", which is what most people want;
-            # a hex value pins the corner glow to its own colour.
-            "glow_color": "",
         },
     }
 
@@ -185,6 +170,8 @@ def _stops(raw: Any, fallback: list, lo: int = 0, hi: int = 100) -> list:
     hence the caller-supplied range.
     """
     stops: list = []
+    if _is_theme_v1(raw):
+        raw = [[stop[0], fallback[i][1]] for i, stop in enumerate(raw)]
     if isinstance(raw, list):
         for item in raw:
             if isinstance(item, dict):
@@ -207,6 +194,12 @@ def _stops(raw: Any, fallback: list, lo: int = 0, hi: int = 100) -> list:
         else:
             deduped.append(stop)
     return deduped[:8]
+
+
+def _is_theme_v1(raw: Any) -> bool:
+    if not isinstance(raw, list) or not all(isinstance(s, list) and len(s) == 2 for s in raw):
+        return False
+    return tuple(str(stop[1]).lower() for stop in raw) in THEME_COLOURS_V1
 
 
 def _normalize_url(value: Any, fallback: str = "") -> str:
@@ -306,12 +299,10 @@ def normalize(raw: Any) -> dict:
 
     ui_raw = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
     ui = cfg["ui"]
-    # "dark"/"light" were the only themes before the palette system; map them
-    # onto their replacements so an older config keeps working.
-    legacy = {"dark": "midnight", "light": "daylight"}
-    theme = ui_raw.get("theme")
-    theme = legacy.get(theme, theme)
-    ui["theme"] = _one_of(theme, THEMES, ui["theme"])
+    surface = ui_raw.get("surface")
+    if surface is None and isinstance(ui_raw.get("theme"), str):       # from version 1
+        surface = "light" if ui_raw["theme"] in LIGHT_THEMES_V1 else "dark"
+    ui["surface"] = _one_of(surface, SURFACES, ui["surface"])
     ui["accent"] = _hex_colour(ui_raw.get("accent"), ui["accent"])
     ui["dial_color"] = _one_of(ui_raw.get("dial_color"), ("threshold", "accent"),
                                ui["dial_color"])
@@ -321,8 +312,6 @@ def normalize(raw: Any) -> dict:
     ui["temp_max"] = _int(ui_raw.get("temp_max"), -20, 200, ui["temp_max"])
     if ui["temp_max"] <= ui["temp_min"]:
         ui["temp_max"] = ui["temp_min"] + 10
-    ui["chart_fill"] = bool(ui_raw.get("chart_fill", ui["chart_fill"]))
-    ui["animate"] = bool(ui_raw.get("animate", ui["animate"]))
     ui["start_page"] = _one_of(ui_raw.get("start_page"), PAGES, ui["start_page"])
     ui["rotate_seconds"] = _int(ui_raw.get("rotate_seconds"), 0, 3600, ui["rotate_seconds"])
     ui["dim_after"] = _int(ui_raw.get("dim_after"), 0, 86400, ui["dim_after"])
@@ -348,13 +337,6 @@ def normalize(raw: Any) -> dict:
         ui["overview_dials"] = ids[:32]
     else:
         ui["overview_dials"] = None
-    ui["pattern"] = _one_of(ui_raw.get("pattern"), PATTERNS, ui["pattern"])
-    ui["pattern_strength"] = _int(ui_raw.get("pattern_strength"), 0, 200,
-                                  ui["pattern_strength"])
-    glow = ui_raw.get("glow_color")
-    ui["glow_color"] = _hex_colour(glow, "") if isinstance(glow, str) and glow.strip() else ""
-    ui["show_vm_cpu"] = bool(ui_raw.get("show_vm_cpu", ui["show_vm_cpu"]))
-
     favorites: list = []
     raw_favorites = ui_raw.get("favorites")
     if isinstance(raw_favorites, list):
@@ -363,15 +345,6 @@ def normalize(raw: Any) -> dict:
             if colour and colour not in favorites:
                 favorites.append(colour)
     ui["favorites"] = favorites[:MAX_FAVORITES]
-
-    series: list = []
-    raw_series = ui_raw.get("series")
-    if isinstance(raw_series, list):
-        for item in raw_series:
-            colour = _hex_colour(item, "")
-            if colour:
-                series.append(colour)
-    ui["series"] = (series or list(DEFAULT_SERIES))[:8]
 
     return cfg
 

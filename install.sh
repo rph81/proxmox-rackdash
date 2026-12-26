@@ -193,7 +193,7 @@ fi
 # --------------------------------------------------------------- prerequisites
 
 command -v "$PYTHON" >/dev/null || die "python3 is required (apt install python3)"
-"$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+"$PYTHON" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
   || die "python 3.11 or newer is required"
 command -v systemctl >/dev/null || die "systemd is required"
 

@@ -96,15 +96,15 @@ def test_files_exchanged_for_links():
 def test_files_reading_links():
     print("files: links and pipes are not read")
     with folder() as tmp:
-        victim, path = os.path.join(tmp, "victim"), settings_file(tmp, theme="ember")
+        victim, path = os.path.join(tmp, "victim"), settings_file(tmp, start_page="vms")
         Settings(path)
-        open(victim, "w").write('{"ui": {"theme": "nord"}, "key_hash": "x"}')
+        open(victim, "w").write('{"ui": {"start_page": "temps"}, "key_hash": "x"}')
         before = _state(victim)
         for name in (path, path + ".bak"):
             os.unlink(name)
             os.symlink(victim, name)
         opened = Settings(path)
-        check("settings and copy", opened.config["ui"]["theme"], "midnight")
+        check("settings and copy", opened.config["ui"]["start_page"], "overview")
         check("with a message", "cannot be read" in opened.warning)
         check("keys and certificate", AccessFile(path).key_hash(), None)
         check("the file behind the links is unchanged", _state(victim), before)

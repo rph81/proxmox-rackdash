@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LAYOUT, TOUCH } from './browser.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PORT = Number(process.env.PAGETEST_PORT || 8407);
@@ -36,6 +37,12 @@ if (!chrome) {
   const required = process.env.REQUIRE_CHROME === '1';
   console.log(`page tests ${required ? 'FAILED' : 'SKIPPED'}: no Chrome or Chromium was found`);
   process.exit(required ? 1 : 0);
+}
+
+const version = execFileSync(PYTHON, ['-c', 'import sys; print(*sys.version_info[:2])'], { encoding: 'utf8' }).split(' ').map(Number);
+if (version[0] < 3 || version[1] < 11) {
+  console.log(`page tests FAILED: they need Python 3.11 or newer; ${PYTHON} is ${version.join('.')}. Name another one with PYTHON=...`);
+  process.exit(1);
 }
 
 const failures = [];
@@ -94,8 +101,15 @@ class Page {
     await page.call('Log.enable');
     await page.call('Emulation.setDeviceMetricsOverride',
       { width: 1280, height: 400, deviceScaleFactor: 1, mobile: false });
-    await until(() => page.run('Boolean(state.config)'));
+    await page.ready();
     return page;
+  }
+
+  /** After each loading: `T` is the core of the page, the same one the page uses. */
+  async ready(test = 'true') {
+    const good = await until(() => this.run(`import('/core.js').then((core) => { window.T = core;
+      return Boolean(core.state.config && document.querySelector('.bd') && (${test})); })`));
+    if (!good) throw new Error(`the page did not get ready: ${test}\n${this.errors.join('\n')}`);
   }
 
   async call(method, params = {}) {
@@ -127,7 +141,14 @@ class Page {
       await this.call('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 });
     }
   }
-  async show(name) { await this.run(`showPage('${name}'); poll()`); await sleep(250); }
+  async show(name, sub = null) {
+    await this.run(`T.app.go('${name}', ${JSON.stringify(sub)}); T.app.poll()`); await sleep(450);
+  }
+  /** Nothing cut off, nothing outside, nothing too small for a finger. */
+  async fits(name) {
+    check(`${name}: nothing is cut off, every button is large enough`,
+      [await this.run(LAYOUT), await this.run(TOUCH), await this.run('document.scrollingElement.scrollHeight - innerHeight')], [[], [], 0]);
+  }
   async shot(name) {
     if (!shots) return;
     mkdirSync(shots, { recursive: true });
@@ -182,97 +203,165 @@ async function main() {
   const processes = execFileSync('ps', ['-Ao', 'args'], { encoding: 'utf8', maxBuffer: 1 << 26 });
   check('the key is not in the list of processes', processes.includes(SCREEN_KEY), false);
   check('and not in the log', simulator.output.includes(SCREEN_KEY), false);
-  check('the screen is unlocked', Boolean(await until(() => screen.run('poll().then(() => !state.snapshot.access.locked)'))));
-  await screen.run("patchUi({ theme: 'nord' })");
-  check('a change on it is saved without a question', Boolean(await until(async () =>
-    (await (await fetch(`${BASE}/api/config`)).json()).ui.theme === 'nord')));
+  const ui = () => fetch(`${BASE}/api/config`).then((answer) => answer.json()).then((config) => config.ui);
+  check('the screen is unlocked', Boolean(await until(() => screen.run('T.app.poll().then(() => !T.state.snapshot.access.locked)'))));
+  await screen.run("T.app.patchUi({ accent: '#ff8800' })");
+  check('a change on it is saved without a question', Boolean(await until(async () => (await ui()).accent === '#ff8800')));
+  check('and is in use', await screen.run("document.documentElement.style.getPropertyValue('--acc')"), '#ff8800');
   await screen.call('Page.reload');
-  await until(() => screen.run('Boolean(state.config)'));
+  await screen.ready();
   check('it stays unlocked when the page is loaded again',
-    await screen.run('poll().then(() => state.snapshot.access.locked)'), false);
+    await screen.run('T.app.poll().then(() => T.state.snapshot.access.locked)'), false);
 
-  console.log('every page at 1280 x 400');
+  console.log('every page at 1280 x 400, in black and in white');
+  check('without an address there is no Home page', await screen.run("[...document.querySelectorAll('.rail button')].filter((b) => !b.hidden).length"), 6);
   await send(`${BASE}/api/config`, 'PUT', { homeassistant: { url: `http://127.0.0.1:${FAN}/api/state` } }, KEY);
   await screen.call('Page.reload');                       // as the page itself does after this change
-  await until(() => screen.run('Boolean(state.config && state.config.homeassistant.url)'));
-  for (const name of ['overview', 'performance', 'temps', 'vms', 'proxmox', 'settings', 'homeassistant']) {
-    await screen.show(name);
-    check(`${name}: visible and inside the panel`, await screen.run(`(() => {
-      const box = document.getElementById('page-${name}').getBoundingClientRect(), root = document.scrollingElement;
-      return [box.width > 1000, box.height > 300, box.right <= 1280 + 3, box.bottom <= 400 + 3,   // pixel shift moves it a little
-              root.scrollWidth <= 1280, root.scrollHeight <= 400]; })()`), Array(6).fill(true));
-    await screen.shot(name);
+  await screen.ready('core.state.config.homeassistant.url');
+  const every = [['overview'], ['performance'], ['performance', { usage: 'cpu' }], ['performance', { usage: 'mem' }], ['performance', { usage: 'net' }],
+    ['temps'], ['temps', { fan: 1 }], ['temps', { fan: 3 }], ['vms'], ['vms', { type: 'qemu', id: 102, name: 'docker-host' }], ['proxmox'],
+    ...['theme', 'screen', 'care', 'connections', 'about'].map((tab) => ['settings', { tab }])];
+  for (const surface of ['light', 'dark']) {
+    await screen.run(`T.app.patchUi({ surface: '${surface}' })`);
+    for (const [name, sub] of every) {
+      await screen.show(name, sub);
+      const title = `${surface}-${name}${sub ? `-${Object.values(sub)[0]}` : ''}`;
+      await screen.fits(title);
+      await screen.shot(title);
+    }
   }
+  check('the settings need no scrolling', await screen.run(`(async () => { const long = [];
+    for (const tab of ['theme', 'screen', 'care', 'connections', 'about']) { T.app.go('settings', { tab });
+      for (const box of document.querySelectorAll('.thm .pn')) if (box.scrollHeight > box.clientHeight + 1) long.push(tab); }
+    return long; })()`), []);
+  await screen.show('homeassistant');
   check('the Home Assistant frame is 1204 x 340', await screen.run(`(() => {
-    const r = document.getElementById('ha-frame').getBoundingClientRect();
+    const r = document.querySelector('.ha').getBoundingClientRect();
     return [Math.round(r.width), Math.round(r.height)]; })()`), [1204, 340]);
   await screen.show('overview');
-  check('all well: green, no message', await screen.run(
-    "[document.getElementById('conn-dot').className, document.getElementById('banner').hidden]"), ['dot on', true]);
-  check('a two-wire fan is not counted as turning', await screen.has('#overview-strip', '2 turning · 1 2-wire'));
+  check('it stays loaded in the background', await screen.run("[document.querySelectorAll('.ha').length, document.querySelector('.ha').hidden]"), [1, true]);
+  check('all well: green, in words', [await screen.run("document.querySelector('.top .dot').className"), await screen.text('.st b')], ['dot ', 'All in order']);
+  check('a two-wire fan is shown as one', await screen.has('.fd3 .f:nth-child(3) small', '2-wire fan'));
+  check('six dials', await screen.run("document.querySelectorAll('.ov .gd').length"), 6);
+
+  console.log('settings by hand');
+  await screen.show('settings', { tab: 'theme' });
+  await screen.click('.sws button[aria-label="Purple"]');
+  check('an accent colour is used at once and stored', [await screen.run("document.documentElement.style.getPropertyValue('--acc')"),
+    Boolean(await until(async () => (await ui()).accent === '#a033ff'))], ['#a033ff', true]);
+  await screen.click('.svd .e');
+  check('and kept as a favourite', Boolean(await until(async () => (await ui()).favorites.includes('#a033ff'))));
+  await screen.show('settings', { tab: 'screen' });
+  await screen.click('.pick button:nth-child(2)');         // the processor is taken off the start page
+  check('a dial can be taken off the start page', Boolean(await until(async () => {
+    const list = (await ui()).overview_dials; return list && !list.includes('cpu') && list.length === 5; })));
+  await screen.show('overview');
+  check('and is gone there', await screen.run("[...document.querySelectorAll('.ov .gd p')].map((p) => p.textContent).includes('CPU')"), false);
+  await screen.run('T.app.patchUi({ overview_dials: null })');
+  await screen.show('settings', { tab: 'care' });
+  await screen.click('.thm .pn:nth-child(3) .swt');
+  check('dark hours are switched on with usual times', Boolean(await until(async () => {
+    const now = await ui(); return now.sleep_from === '23:00' && now.sleep_to === '07:00'; })));
+  await screen.fits('dark hours');
+  await screen.run("T.app.patchUi({ sleep_from: '', sleep_to: '' })");
 
   console.log('old values (R2, R7, R8)');
   await simulate({ fail: ['storage'], cut: ['guests'] },
     (s) => s.sources.storage.stale && s.sources.guests.stale);
   await screen.show('proxmox');
-  check('storage shows its age', /^\d+ (s|min) old$/.test(await screen.text('#pve-storage-tag')));
-  check('and still its values', (await screen.text('#pve-storage')).includes('local-lvm'));
-  check('tasks go on as usual', (await screen.text('#pve-tasks-tag')).includes('old'), false);
-  check('the lamp is not green', await screen.run("document.getElementById('conn-dot').className"), 'dot warn');
-  check('the message names the cause', await screen.has('#banner', 'cut off'));
+  check('storage shows its age', /^\d+ (s|min) old$/.test(await screen.text('.nod .pn:nth-child(2) .hd small')));
+  check('and still its values', (await screen.text('.nod .pn:nth-child(2)')).includes('local-lvm'));
+  check('tasks go on as usual', (await screen.text('.nod .pn:nth-child(3) .hd small')).includes('old'), false);
+  check('the lamp is not green', await screen.run("document.querySelector('.top .dot').className"), 'dot am');
   await screen.shot('old-values');
   await screen.show('vms');
-  check('a cut-off answer: the guests stay, with their age',
-    [(await screen.text('#vm-count')).endsWith('old'), await screen.run("document.querySelectorAll('#vm-grid .vm').length > 5")],
-    [true, true]);
+  check('a cut-off answer: the machines stay, with their age',
+    [(await screen.text('.vms .hx small')).endsWith('old'), await screen.run("document.querySelectorAll('.vm').length > 5")], [true, true]);
+  check('after a second attempt the message names the cause', await screen.has('.flt', 'cut off', 30));
+  await screen.fits('old values');
   await simulate({}, (s) => s.status.level === 'ok');
   check('and all is well again', Boolean(await until(() => screen.run(
-    "poll().then(() => document.getElementById('banner').hidden)"))));
+    "T.app.poll().then(() => document.querySelector('.flt').hidden)"))));
 
   console.log('fans (R6, R+2, R+7)');
   await simulate({ stopped: [2] }, (s) => s.temps.count.stopped === 1);
   await screen.show('overview');
-  check('a stopped fan is named', await screen.has('#overview-strip .stat.bad', 'Rear'));
-  check('in red', await screen.run(`getComputedStyle(document.querySelector('.stat.bad .stat-value')).color
-    === (() => { const i = document.createElement('i'); i.style.color = 'var(--bad)'; document.body.append(i);
-                 const c = getComputedStyle(i).color; i.remove(); return c; })()`));
-  check('only one counts as turning', await screen.has('#overview-strip .stat.bad', '1 turning · 1 2-wire'));
-  check('the message says it too', await screen.has('#banner', 'Rear has stopped'));
+  check('a stopped fan is named', await screen.has('.st b', 'Rear has stopped'));
+  check('in red, with a sign', await screen.run(`(() => { const i = document.createElement('i'); i.style.color = 'var(--bad)'; document.body.append(i);
+    const red = getComputedStyle(i).color; i.remove();
+    return [getComputedStyle(document.querySelector('.st b')).color === red, document.querySelectorAll('.fdr.bad svg').length]; })()`), [true, 1]);
+  check('the other fans are not marked', await screen.run("document.querySelectorAll('.fdr').length"), 3);
   await screen.shot('stopped-fan');
-  await screen.show('temps');
-  check('on the Temps page as well', [await screen.has('#temps-fans .fan.bad', 'stopped'),
-    await screen.has('#temps-fans .fan:nth-child(3)', '2-wire')], [true, true]);
+  await screen.click('.st');
+  check('a tap gives the next steps', await screen.has('.dlg', 'whether something blocks it'));
+  await screen.fits('next steps');
+  await screen.click('.dlg .bt');
+  check('and leads to the fan', await screen.has('.fan .l .hd', 'Rear'));
+  check('which says it as well', await screen.has('.fan .m .hd small', 'stands still'));
+  check('the message is on every page', await screen.has('.flt', 'Rear has stopped'));
   await simulate({}, (s) => s.temps.count.stopped === 0);
 
-  await screen.run('openFan(1); poll()');
-  check('a manual speed is offered with an end', await screen.run(
-    "[...document.querySelectorAll('#fd-mode button')].filter((b) => !b.hidden).map((b) => b.textContent)"),
-    ['Curve', '30 min', '1 h', '4 h']);
-  await screen.click('#fd-mode button[data-seconds="1800"]');
-  check('the end is shown', await screen.has('#fd-reason', 'manual until'));
-  const left = await until(async () => {
-    const fan = (await (await fetch(`${BASE}/api/state`)).json()).temps.fans[0];
-    return fan.manual && fan.until - Date.now() / 1000;
-  });
+  await screen.show('temps', { fan: 1 });
+  await screen.click('.fan .l .sgm button:last-child');
+  check('a manual speed always has an end', [await screen.has('.fan .m .hd small', 'until'), await screen.run(
+    "[...document.querySelectorAll('.fan .m .chs .bt')].map((b) => b.textContent)")], [true, ['30 min', '1 h', '4 h']]);
+  const fan = async () => (await (await fetch(`${BASE}/api/state`)).json()).temps.fans[0];
+  await screen.click('.fan .m .chs .bt');
+  const left = await until(async () => { const f = await fan(), rest = f.manual && f.until - Date.now() / 1000; return rest < 1801 && rest; });
   check('and the fan program has it', left > 1700 && left <= 1801);
-  check('everything fits', await screen.run(`(() => { const side = document.querySelector('#fan-detail .detail-side');
-    return side.scrollWidth <= side.clientWidth && side.scrollHeight <= side.clientHeight && document.scrollingElement.scrollHeight <= 400; })()`));
+  await screen.run("document.querySelector('.fan .dl').focus()");
+  const before = Math.round((await fan()).duty);
+  for (let i = 0; i < 5; i++) await screen.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+  check('the dial changes it', Boolean(await until(async () => Math.abs((await fan()).duty - before - 5) <= 1)));
+  check('and the end stays', (await fan()).until - Date.now() / 1000 <= left);
+  await screen.fits('manual speed');
   await screen.shot('manual');
-  await screen.click('#fd-mode button[data-mode="curve"]');
-  check('back to the curve', Boolean(await until(async () =>
-    !(await (await fetch(`${BASE}/api/state`)).json()).temps.fans[0].manual)));
+  await screen.click('.fan .l .sgm button:first-child');
+  check('back to the curve', Boolean(await until(async () => !(await fan()).manual)));
 
   await simulate({ api: 1 }, (s) => s.temps.api === 1);
-  await screen.run('state.fanPending = null; openFan(3); poll()');
-  check('version 1: no speed signal, and never "turning"', await screen.has('#fd-kv', 'no speed signal'));
+  await sleep(6200);                                      // a change is held for six seconds
+  await screen.show('temps', { fan: 3 });
+  check('version 1: no speed signal, and never "turning"', await screen.has('.fan .dl small', 'no speed signal'));
   check('version 1: manual is not offered, with the reason', [await screen.run(
-    "document.querySelector('#fd-mode button[data-seconds]').hidden"), await screen.has('#fd-manual-note', 'version 2')],
-    [true, true]);
-  await screen.shot('version-1-fan');
+    "document.querySelector('.fan .l .sgm button:last-child').disabled"), await screen.has('.fan .m .chs', 'version 2')], [true, true]);
+  await screen.fits('version 1 of the fan program');
   await simulate({ api: 9 }, (s) => s.temps.api === 9);
-  await screen.run('closeFan(); poll()');
-  check('an unknown version is shown with a notice', await screen.has('#banner', 'newer'));
+  await screen.show('temps');
+  check('an unknown version is shown with a notice', await screen.has('.flt', 'newer'));
   await simulate({}, (s) => s.temps.api === 2);
+
+  console.log('care of the screen');
+  const idle = (seconds, changes = {}) => screen.run(`T.app.patchUi(${JSON.stringify(changes)}); T.state.lastTouch = Date.now() - ${seconds * 1000}`);
+  const saver = (kind) => until(() => screen.run(kind ? `!document.getElementById('saver').hidden && document.getElementById('saver').dataset.kind === '${kind}'`
+    : "document.getElementById('saver').hidden"));
+  await screen.show('overview');
+  await idle(90, { saver_after: 60 });
+  check('the screensaver starts', Boolean(await saver('idle')));
+  check('with clock and status', [await screen.has('.sv p', 'All in order'), await screen.has('.sv small', 'CPU')], [true, true]);
+  await screen.shot('screensaver');
+  await screen.click('.rail button:nth-child(4)');
+  check('the tap that wakes it does nothing else', [Boolean(await saver(null)), await screen.run('T.state.page')], [true, 'overview']);
+  await idle(90); await saver('idle');
+  await simulate({ stopped: [2] }, (s) => s.temps.count.stopped === 1);
+  check('a fault wakes the screen', Boolean(await saver(null)));
+  await idle(90);
+  check('it rests again, and the fault stays readable', [Boolean(await saver('idle')), await screen.has('.sv p.bad', 'Rear has stopped')], [true, true]);
+  await idle(200, { sleep_from: '00:00', sleep_to: '23:59' });
+  check('in the dark hours only a red line is left', [Boolean(await saver('night')), await screen.run(
+    "[...document.querySelectorAll('.sv .cd > *')].filter((n) => !n.hidden).map((n) => n.className)")], [true, ['night']]);
+  await screen.shot('dark-hours');
+  await idle(200, { wake_on_fault: false });
+  check('or nothing, when a fault is not to wake it', Boolean(await until(() => screen.run("document.querySelector('.sv .night').hidden"))));
+  await simulate({}, (s) => s.temps.count.stopped === 0);
+  await idle(0, { sleep_from: '', sleep_to: '', wake_on_fault: true, saver_after: 0, rotate_seconds: 10 });
+  await saver(null);
+  await screen.run('T.state.rotateAt = 0');
+  check('the page changes by itself', Boolean(await until(() => screen.run("T.state.page === 'performance'"))));
+  await screen.show('performance', { usage: 'cpu' });
+  await screen.run('T.state.rotateAt = 0'); await sleep(1500);
+  check('but not away from something that was opened', await screen.run("document.querySelectorAll('.dt').length"), 1);
+  await screen.run('T.app.patchUi({ rotate_seconds: 0, saver_after: 600 })');
   check('no errors in the page', screen.errors, []);
 
   console.log('another device');
@@ -280,30 +369,41 @@ async function main() {
   mkdirSync(other);
   start(chrome, [...headless(other), `${BASE}/`]);
   const laptop = await Page.open(await profilePort(other), BASE);
-  const theme = () => fetch(`${BASE}/api/config`).then((r) => r.json()).then((c) => c.ui.theme);
-  await laptop.run("void patchUi({ theme: 'ember' })");
-  check('a change asks for the key', await laptop.has('.ask h2', 'needs the key'));
-  check('nothing is saved yet', await theme(), 'nord');
+  const accent = async () => (await ui()).accent;
+  await laptop.run("void T.app.patchUi({ accent: '#111111' })");
+  check('a change asks for the key', await laptop.has('.dlg .big', 'Unlock changes'));
+  check('nothing is saved yet', await accent(), '#a033ff');
   await laptop.shot('key');
-  await laptop.run("document.querySelector('.ask input').value = 'wrong'");
-  await laptop.click('.ask-buttons button:last-child');
-  check('a wrong key is said', await laptop.has('.ask p', 'not correct'));
-  await laptop.run(`document.querySelector('.ask input').value = '${KEY}'`);
-  await laptop.click('.ask-buttons button:last-child');
-  check('the right one saves the change', Boolean(await until(async () => await theme() === 'ember')));
+  await laptop.run("document.querySelector('.dlg input').value = 'wrong'");
+  await laptop.click('.dlg .go');
+  check('a wrong key is said', await laptop.has('.dlg [role=alert]', 'not correct'));
+  await laptop.run(`document.querySelector('.dlg input').value = '${KEY}'`);
+  await laptop.click('.dlg .go');
+  check('the right one saves the change', Boolean(await until(async () => await accent() === '#111111')));
+  check('the touchscreen follows', Boolean(await until(() => screen.run("T.state.config.ui.accent === '#111111'"))));
 
-  await laptop.run("state.config.revision = 'older'; void patchUi({ theme: 'ice' })");
-  check('settings changed elsewhere: it asks', await laptop.has('.ask h2', 'changed elsewhere'));
-  check('and does not save', await theme(), 'ember');
-  await laptop.click('.ask-buttons button:last-child');
-  check('unless told to', Boolean(await until(async () => await theme() === 'ice')));
+  await laptop.run("T.state.config.revision = 'older'; void T.app.patchUi({ accent: '#222222' })");
+  check('settings changed elsewhere: it asks', await laptop.has('.dlg .big', 'changed elsewhere'));
+  check('and does not save', await accent(), '#111111');
+  await laptop.click('.dlg .go');
+  check('unless told to', Boolean(await until(async () => await accent() === '#222222')));
+
+  console.log('a phone');
+  await laptop.call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await laptop.call('Emulation.setTouchEmulationEnabled', { enabled: true });
+  for (const [name, sub] of every) {
+    await laptop.show(name, sub);
+    const title = `phone-${name}${sub ? `-${Object.values(sub)[0]}` : ''}`;
+    check(`${title}: nothing is cut off, every button is large enough`, [await laptop.run(LAYOUT), await laptop.run(TOUCH)], [[], []]);
+    await laptop.shot(title);
+  }
   check('no errors in the page', laptop.errors, []);
 
   simulator.kill('SIGTERM');
   await simulator.ended;
-  await laptop.run('poll()');
-  check('without the service the page says so', [await laptop.has('#banner', 'Cannot reach'),
-    await laptop.run("document.getElementById('conn-dot').className")], [true, 'dot off']);
+  await laptop.run('T.app.poll()');
+  check('without the service the page says so', [await laptop.has('.flt', 'cannot be reached'),
+    await laptop.run("document.querySelector('.top .dot').className")], [true, 'dot bad']);
 }
 
 const end = (child, signal) => { try { process.kill(-child.pid, signal); } catch (_) { /* gone */ } };

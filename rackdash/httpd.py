@@ -179,15 +179,12 @@ def make_server(collector, bind: str, port: int, web_root: str = WEB_ROOT, *,
                 receive_seconds: float = 15.0):
     """`health` returns a reason when the program is not working, or None."""
 
-    # Who may show this page in a frame is left open, as in version 1. That is
-    # safe for changes: the session cookie is never sent from a frame on
-    # another site.
     def policy() -> str:
-        # The only thing ever framed is the configured Home Assistant page, so
-        # frame-src names exactly its origin and nothing else.
+        # The only thing ever framed is the configured Home Assistant page, and
+        # only that Home Assistant may show this page in a frame of its own.
         origin = config_module.frame_origin(collector.config)
-        return content_security_policy(frame_src=["'self'"] + ([origin] if origin else []),
-                                       inline_styles=True)
+        allowed = ["'self'"] + ([origin] if origin else [])
+        return content_security_policy(frame_src=allowed, frame_ancestors=allowed)
 
     sessions = Sessions(os.path.join(state_dir, "sessions.json") if state_dir else None)
     guard = Guard(

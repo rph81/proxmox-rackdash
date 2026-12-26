@@ -145,7 +145,7 @@ class Device:
         config = {"version": 1, "http": {"bind": "127.0.0.1", "port": port},
                   "proxmox": {"host": pve, "token_id": "demo@pve!screen",
                               "token_secret": "demo-pve-secret", "timeout": 2.0},
-                  "ui": {"theme": "ember"}}
+                  "ui": {"start_page": "vms"}}
         open(self.path("/etc/rackdash/config.json"), "w").write(json.dumps(config))
         open(self.path("/etc/systemd/system/rackdash.service"), "w").write(textwrap.dedent("""\
             [Service]
@@ -272,9 +272,9 @@ def test_install_update_from_version_1():
             print(d.output)
             return
         config = d.config()
-        check("port, server, key and theme were kept",
+        check("port, server, key and first page were kept",
               (config["http"]["port"], config["proxmox"]["host"], config["proxmox"]["token_secret"],
-               config["ui"]["theme"]), (port, pve.url, "demo-pve-secret", "ember"))
+               config["ui"]["start_page"]), (port, pve.url, "demo-pve-secret", "vms"))
         check("the new version answers on it", "version" in d.ask(port))
         check("the certificate was stored", d.ask(port, "/api/state")["proxmox"]["error"] is None
               or wait_until(lambda: d.ask(port, "/api/state")["proxmox"]["ok"], 8))
@@ -282,7 +282,7 @@ def test_install_update_from_version_1():
         check("the installed screen got its key without being asked for", len(key) > 20)
         check("and was restarted", "restart rackdash-kiosk" in d.read("/systemctl.log"))
 
-        config["ui"]["theme"] = "nord"
+        config["ui"]["start_page"] = "temps"
         open(d.path("/etc/rackdash/config.json"), "w").write(json.dumps(config))
         check("back to version 1", d.run("--rollback"), 0)
         check("it answers", d.ask(port).get("generation"), 1)
@@ -290,8 +290,8 @@ def test_install_update_from_version_1():
         check("and its own screen", "rackdash-kiosk --key" in
               d.read("/etc/systemd/system/rackdash-kiosk.service"), False)
         check("and forward again", d.run("--rollback"), 0)
-        check("with the settings of version 2", (d.ask(port).get("ok"), d.config()["ui"]["theme"]),
-              (True, "nord"))
+        check("with the settings of version 2", (d.ask(port).get("ok"), d.config()["ui"]["start_page"]),
+              (True, "temps"))
 
 
 def test_install_failed_update():
@@ -344,8 +344,8 @@ def test_install_trial():
             print(d.output)
             return
         check("both answer", (d.ask(port).get("generation"), d.ask(trial).get("ok")), (1, True))
-        check("with a copy of the settings", (d.config("rackdash-trial")["ui"]["theme"],
-                                              d.config("rackdash-trial")["http"]["port"]), ("ember", trial))
+        check("with a copy of the settings", (d.config("rackdash-trial")["ui"]["start_page"],
+                                              d.config("rackdash-trial")["http"]["port"]), ("vms", trial))
         check("the installed version and the screen are untouched", [d.read(n) for n in names], before)
         check("no key for the screen was made", os.path.exists(d.path("/home/demo/.config")), False)
         log = d.read("/systemctl.log").splitlines()

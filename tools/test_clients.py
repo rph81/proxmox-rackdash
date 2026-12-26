@@ -144,3 +144,11 @@ def test_environment_is_ignored():
             os.environ.pop("http_proxy", None)
             os.environ.pop("HTTP_PROXY", None)
         check("the proxy saw nothing", proxy.requests, [])
+
+
+def test_missing_sensors():
+    print("fans: which sensor no longer answers (version 2 of the fan program)")
+    lost = [{"id": "disk:any", "label": "Hottest drive", "since": 1.0, "last": 44.0},
+            {"id": "probe:2"}, {"label": 5}, None, "probe:1"]
+    check("named by label, else by id", fanctl._missing_names(lost), ["Hottest drive", "probe:2", "probe:1"])
+    check("nothing usable is no fault", [fanctl._missing_names(x) for x in (None, {}, "x")], [[], [], []])

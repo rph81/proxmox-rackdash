@@ -25,6 +25,9 @@ import tempfile
 import time
 import traceback
 
+if sys.version_info < (3, 11):
+    sys.exit("The tests need Python 3.11 or newer; this is " + sys.version.split()[0] + ".")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from testkit import FAILURES, check, close  # noqa: E402  (also finds the package)
@@ -45,15 +48,14 @@ GIB = 1024 ** 3
 def test_config_normalisation():
     print("config normalisation")
     base = cfg.default_config()
-    check("default theme", base["ui"]["theme"], "midnight")
+    check("default surface", base["ui"]["surface"], "dark")
     check("default bind is loopback", base["http"]["bind"], "127.0.0.1")
-    check("series palette present", len(base["ui"]["series"]), 8)
 
     hostile = cfg.normalize({
         "http": {"port": 99999},
         "proxmox": {"host": "192.0.2.10:8006", "interval": 0.01, "link_mbit": -5},
         "fanctl": {"source": "banana", "sensors": "cpro:temp1"},
-        "ui": {"theme": "nope", "accent": "red", "temp_min": 80, "temp_max": 20,
+        "ui": {"surface": "nope", "accent": "red", "temp_min": 80, "temp_max": 20,
                "dim_level": 999, "usage_stops": [[200, "#ff0000"], ["x", "#00ff00"]]},
     })
     check("port clamped", hostile["http"]["port"], 65535)
@@ -62,39 +64,29 @@ def test_config_normalisation():
     check("link speed floored", hostile["proxmox"]["link_mbit"], 1)
     check("unknown source falls back", hostile["fanctl"]["source"], "fanctl-selected")
     check("bare sensor string accepted", hostile["fanctl"]["sensors"], ["cpro:temp1"])
-    check("unknown theme falls back", hostile["ui"]["theme"], "midnight")
-    check("bad colour falls back", hostile["ui"]["accent"], "#4aa3ff")
+    check("unknown surface falls back", hostile["ui"]["surface"], "dark")
+    check("bad colour falls back", hostile["ui"]["accent"], "#0a84ff")
     check("temp max raised above min", hostile["ui"]["temp_max"], 90)
     check("dim level clamped", hostile["ui"]["dim_level"], 90)
     check("stop clamped and kept", hostile["ui"]["usage_stops"][-1], [100, "#ff0000"])
 
-    # Themes replaced the old two-value setting; old configs must still load.
-    check("legacy dark", cfg.normalize({"ui": {"theme": "dark"}})["ui"]["theme"], "midnight")
-    check("legacy light", cfg.normalize({"ui": {"theme": "light"}})["ui"]["theme"], "daylight")
-    for theme in cfg.THEMES:
-        if cfg.normalize({"ui": {"theme": theme}})["ui"]["theme"] != theme:
-            FAILURES.append(f"theme {theme} was not accepted")
-    print(f"  ok   all {len(cfg.THEMES)} themes accepted")
+    # What version 1 stored for its themes becomes the new appearance.
+    old = [[0, "#3fb950"], [60, "#d29922"], [75, "#db6d28"], [90, "#f85149"]]
+    taken = cfg.normalize({"ui": {"theme": "daylight", "accent": "#123456", "favorites": ["#abcdef"],
+                                  "usage_stops": old, "pattern": "dots", "glow_color": "#ff0000",
+                                  "temp_stops": [[30, "#010203"], [80, "#ff2a1f"]]}})["ui"]
+    check("a light theme gives the white surface", taken["surface"], "light")
+    for theme in ("midnight", "bambu", "dark"):
+        check(f"{theme} gives the black one", cfg.normalize({"ui": {"theme": theme}})["ui"]["surface"], "dark")
+    check("accent and saved colours are kept", (taken["accent"], taken["favorites"]), ("#123456", ["#abcdef"]))
+    check("the steps of a theme get the new colours, at their places", taken["usage_stops"],
+          [[0, "#00cc50"], [60, "#ffc400"], [75, "#ff8800"], [90, "#ff2a1f"]])
+    check("colours somebody picked are kept", taken["temp_stops"], [[30, "#010203"], [80, "#ff2a1f"]])
+    check("nothing of the themes is left", {"theme", "pattern", "glow_color", "series"} & set(taken), set())
 
     check("garbage input yields defaults", cfg.normalize("nonsense")["version"],
           2)                              # was 1; version 2 of the program raised the file format
 
-    # Backdrops are independent of the theme, so a theme change must not
-    # silently reset the pattern someone chose.
-    check("default backdrop is off", base["ui"]["pattern"], "none")
-    for pattern in cfg.PATTERNS:
-        if cfg.normalize({"ui": {"pattern": pattern}})["ui"]["pattern"] != pattern:
-            FAILURES.append(f"pattern {pattern} was not accepted")
-    print(f"  ok   all {len(cfg.PATTERNS)} backdrops accepted")
-    backdrop = cfg.normalize({"ui": {"pattern": "zzz", "pattern_strength": 900,
-                                     "glow_color": "#FF8800"}})["ui"]
-    check("unknown pattern falls back", backdrop["pattern"], "none")
-    check("strength clamped", backdrop["pattern_strength"], 200)
-    check("glow colour lowercased", backdrop["glow_color"], "#ff8800")
-    check("blank glow means follow the accent",
-          cfg.normalize({"ui": {"glow_color": "   "}})["ui"]["glow_color"], "")
-    check("bad glow colour rejected",
-          cfg.normalize({"ui": {"glow_color": "rebeccapurple"}})["ui"]["glow_color"], "")
     check("overview dials automatic by default", base["ui"]["overview_dials"], None)
     check("overview dials pinned, deduplicated",
           cfg.normalize({"ui": {"overview_dials": ["cpu", " hwmon:x ", "cpu", 3, ""]}})["ui"]["overview_dials"],
@@ -106,9 +98,6 @@ def test_config_normalisation():
     check("offered range accepted", cfg.normalize({"ui": {"temps_range": 36000}})["ui"]["temps_range"], 36000)
     check("unoffered range falls back",
           cfg.normalize({"ui": {"temps_range": 4242}})["ui"]["temps_range"], 3600)
-    kept = cfg.merge(cfg.normalize({"ui": {"pattern": "circuit"}}),
-                     {"ui": {"theme": "bambu"}})["ui"]
-    check("changing theme keeps the backdrop", kept["pattern"], "circuit")
 
     # Screen care: on by default, because retention builds up before anyone
     # thinks to open Settings.
@@ -159,10 +148,10 @@ def test_secrets_never_leave():
     check("absent token reads empty", blank["proxmox"]["token_secret"], "")
 
     # A partial PUT must not wipe the connection settings.
-    merged = cfg.merge(current, {"ui": {"theme": "bambu"}})
+    merged = cfg.merge(current, {"ui": {"surface": "light"}})
     check("merge keeps host", merged["proxmox"]["host"], "https://pve.lan:8006")
     check("merge keeps token", merged["proxmox"]["token_secret"], "uuid-here")
-    check("merge applies the patch", merged["ui"]["theme"], "bambu")
+    check("merge applies the patch", merged["ui"]["surface"], "light")
 
 
 def test_proxmox_shaping():
