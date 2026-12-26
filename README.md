@@ -581,3 +581,6 @@ systemd/         templates of the service and kiosk units
 ## Licence
 
 MIT.
+
+The typeface Figtree in `web/` is under the SIL Open Font License, see
+`web/OFL.txt`.

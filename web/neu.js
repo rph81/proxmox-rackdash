@@ -417,7 +417,7 @@ export function dialog(build, label) {
     let result;
     const node = h('dialog', { class: 'dlg', 'aria-label': label });
     const close = (value) => { result = value; node.close(); };
-    node.append(...[build(close)].flat());
+    node.append(...[build(close)].flat().filter(Boolean));
     node.addEventListener('close', () => { node.remove(); resolve(result); });
     node.addEventListener('click', (event) => { if (event.target === node) close(undefined); });
     document.body.append(node); node.showModal();
@@ -531,7 +531,7 @@ export function chartGroup() {
 }
 
 /**
- * Lines over time. `update({series: [{name, colour, points: [[t, v|null]]}], from, to})`.
+ * Lines over time. `update({series: [{name, colour, dash, points: [[t, v|null]]}], from, to, gap})`.
  * `low`/`high` fix the scale; otherwise it follows the data. Gaps stay gaps.
  */
 export function chart({ label, group = chartGroup(), low = null, high = null, format = String, axis = format, names = true, marks = null, gap = null }) {
@@ -574,7 +574,7 @@ export function chart({ label, group = chartGroup(), low = null, high = null, fo
     }
     const ends = [];
     data.series.forEach((line, k) => {
-      const points = seen[k], limit = gap || Math.max(30, (to - from) / 40);
+      const points = seen[k], limit = data.gap || gap || Math.max(30, (to - from) / 40);
       let path = '', last = null, end = null;
       for (const [t, v] of points) {
         if (!isNumber(v)) { last = null; continue; }
@@ -582,7 +582,7 @@ export function chart({ label, group = chartGroup(), low = null, high = null, fo
         last = t; end = [t, v];
       }
       if (!end) return;
-      out.push(s('path', { d: path, class: 'ln', style: { stroke: line.colour } }));
+      out.push(s('path', { d: path, class: 'ln', style: { stroke: line.colour }, 'stroke-dasharray': line.dash ? '7 6' : null }));
       const cy = y(clamp(end[1], scale.lo, scale.hi));
       out.push(s('circle', { cx: x(end[0]), cy, r: 4.5, style: { fill: line.colour } }));
       ends.push({ name: line.name, y: cy, colour: line.colour });
@@ -602,7 +602,7 @@ export function chart({ label, group = chartGroup(), low = null, high = null, fo
   function point(t) {
     if (!plot || !box) return;
     if (t === null || drag) { tip.hidden = true; if (!drag) box.replaceChildren(); return; }
-    const reach = gap || Math.max(30, (plot.to - plot.from) / 40), rows = [];
+    const reach = data.gap || gap || Math.max(30, (plot.to - plot.from) / 40), rows = [];
     let moment = null;
     for (const line of data.series) {
       let best = null;
@@ -706,7 +706,7 @@ export function curveEditor({ label = 'Fan curve', from = 20, to = 100, low = 0,
     if (state.now && isNumber(state.now[0]) && isNumber(state.now[1])) {
       const [t, d] = state.now, cx = x(clamp(t, from, to)), cy = y(d), right = cx > W - 150;
       out.push(s('circle', { class: 'nw', cx, cy, r: 7 }),
-        s('text', { class: 'nm', x: cx + (right ? -13 : 13), y: cy > H - B - 34 ? cy - 14 : cy + 26, 'text-anchor': right ? 'end' : 'start' }, `now ${t.toFixed(1)}° · ${Math.round(d)} %`));
+        s('text', { class: 'nm', x: cx + (right ? -13 : 13), y: cy > H - B - 58 ? cy - 14 : cy + 26, 'text-anchor': right ? 'end' : 'start' }, `now ${t.toFixed(1)}° · ${Math.round(d)} %`));
     }
     const focus = root.contains(document.activeElement);
     root.setAttribute('viewBox', `0 0 ${W} ${H}`);
