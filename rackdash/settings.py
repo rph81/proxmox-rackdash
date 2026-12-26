@@ -63,7 +63,7 @@ class Settings:
 
     def _stamp(self) -> tuple | None:
         try:
-            info = os.stat(self.path)
+            info = os.lstat(self.path)
         except OSError:
             return None
         return (info.st_mtime_ns, info.st_size, info.st_ino)

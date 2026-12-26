@@ -8,7 +8,7 @@ import stat
 
 from testkit import check, folder, refused, settings_file
 
-from rackdash import config as cfg, settings as settings_module
+from rackdash import config as cfg, files, settings as settings_module
 from rackdash.settings import Conflict, Settings, SettingsError
 
 
@@ -124,11 +124,11 @@ def test_settings_full_disk():
     with folder() as tmp:
         path = settings_file(tmp, theme="ember")
         opened = Settings(path)
-        real = cfg.write_private
+        real = files.write_private
 
         def full(*args):
             raise OSError(28, "No space left on device")
-        cfg.write_private = full
+        files.write_private = full
         try:
             refused("not saved is said", SettingsError,
                     lambda: opened.change(lambda c: cfg.merge(c, {"ui": {"theme": "nord"}})),
@@ -136,7 +136,7 @@ def test_settings_full_disk():
             check("the settings in use did not change", opened.config["ui"]["theme"], "ember")
             check("the start works without space", Settings(path).config["ui"]["theme"], "ember")
         finally:
-            cfg.write_private = real
+            files.write_private = real
         check("the file is complete", cfg.load(path)["ui"]["theme"], "ember")
 
 

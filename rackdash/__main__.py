@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from . import __version__, config as config_module, guard, transport, watchdog
+from . import __version__, config as config_module, files, guard, transport, watchdog
 from .access import AccessFile, path_for
 from .collector import Collector
 from .httpd import make_server, serve_forever
@@ -104,12 +104,16 @@ def _key(args) -> int:
         return OK
     key = guard.new_key()
     if args.kiosk:
-        folder = os.path.dirname(os.path.abspath(args.kiosk))
-        if not os.path.isdir(folder) or os.path.islink(folder):
-            print(f"{folder} is not a folder.", file=sys.stderr)
+        if os.geteuid() == 0 and not args.user:
+            print("Say whose touchscreen it is: --user NAME", file=sys.stderr)
             return BROKEN
         # The file first: without it the stored hash would be of no use.
-        config_module.write_private(args.kiosk, key + "\n")
+        try:
+            with files.acting_as(args.user):
+                files.write_private(args.kiosk, key + "\n")
+        except (KeyError, OSError) as exc:
+            print(f"The key could not be written to {args.kiosk}: {exc}", file=sys.stderr)
+            return BROKEN
         access.set_kiosk_hash(guard.hash_key(key))
         print(f"The touchscreen has a new key in {args.kiosk}. "
               "Restart it: sudo systemctl restart rackdash-kiosk")
@@ -331,6 +335,7 @@ def _parser() -> argparse.ArgumentParser:
     which.add_argument("--new", action="store_true", help="make a new key and show it once")
     which.add_argument("--kiosk", metavar="FILE",
                        help="make the key of the built-in touchscreen and write it to this file")
+    key.add_argument("--user", help="with --kiosk: the user the touchscreen runs as")
     which.add_argument("--revoke-kiosk", action="store_true",
                        help="the key of the touchscreen stops working")
     key.set_defaults(run=_key)

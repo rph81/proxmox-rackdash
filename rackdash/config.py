@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 from typing import Any
 from urllib.parse import urlsplit
+
+from . import files
 
 MAX_FAVORITES = 10
 
@@ -456,8 +457,7 @@ def load(path: str) -> dict:
     reach, or `Damaged`.  Nothing is replaced by a default silently: a section
     of the wrong type would otherwise lose the server address on the next save.
     """
-    with open(path, "rb") as handle:
-        raw = handle.read()
+    raw = files.read_private(path)
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
@@ -472,40 +472,4 @@ def load(path: str) -> dict:
 
 def save(path: str, cfg: dict) -> None:
     """Write the settings so that a crash or a full disk leaves the old file."""
-    write_private(path, json.dumps(cfg, indent=2) + "\n")
-
-
-def write_private(path: str, text: str) -> None:
-    """Replace `path` in one step with a file only its owner can read.
-
-    When root does this for the service, the file goes to whoever owns the
-    folder; the service could not read it otherwise.
-    """
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".new-")      # mode 0600
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if os.geteuid() == 0:
-            owner = os.stat(directory)
-            os.chown(tmp, owner.st_uid, owner.st_gid)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    # The new name is only certain to survive a power cut once the folder
-    # itself has been written.
-    try:
-        folder = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
-    except OSError:
-        pass
+    files.write_private(path, json.dumps(cfg, indent=2) + "\n")

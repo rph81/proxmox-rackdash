@@ -15,7 +15,7 @@ import os
 import threading
 import time
 
-from . import config as config_module
+from . import files
 from .transport import clean_fingerprint
 
 LOG = logging.getLogger("rackdash.access")
@@ -36,7 +36,7 @@ class AccessFile:
         """The current content. An unreadable file permits nothing: no key
         opens the settings and no certificate is accepted."""
         try:
-            info = os.stat(self.path)
+            info = os.lstat(self.path)
             stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
         except OSError:
             stamp = None
@@ -46,8 +46,7 @@ class AccessFile:
             data: dict = {}
             if stamp is not None:
                 try:
-                    with open(self.path, encoding="utf-8") as handle:
-                        parsed = json.load(handle)
+                    parsed = json.loads(files.read_private(self.path).decode("utf-8"))
                     if isinstance(parsed, dict):
                         data = parsed
                     else:
@@ -59,7 +58,7 @@ class AccessFile:
 
     def _write(self, **changes) -> None:
         data = {**self._read(), **changes}
-        config_module.write_private(self.path, json.dumps(data, indent=2) + "\n")
+        files.write_private(self.path, json.dumps(data, indent=2) + "\n")
 
     # -- the RackDash key ---------------------------------------------------
 

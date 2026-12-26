@@ -20,6 +20,8 @@ import time
 import urllib.error
 import urllib.request
 
+from . import files
+
 PAGE = """<!doctype html>
 <meta charset="utf-8">
 <title>rackdash</title>
@@ -45,12 +47,8 @@ def read_key(path: str) -> str:
 def write_page(folder: str, port: int, key: str) -> str:
     """Write the start page, readable by this user only, and return its path."""
     path = os.path.join(folder, "rackdash-kiosk.html")
-    temporary = f"{path}.{os.getpid()}"
     address = f"http://127.0.0.1:{port}/?kiosk=1" + (f"#k={key}" if key else "")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(PAGE.format(address=address))
-    os.replace(temporary, path)
+    files.write_private(path, PAGE.format(address=address))
     return path
 
 
