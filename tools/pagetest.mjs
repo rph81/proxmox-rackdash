@@ -139,7 +139,8 @@ class Page {
 const directory = mkdtempSync(join(tmpdir(), 'rackdash-page-'));
 const children = [];
 function start(command, args, options = {}) {
-  const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], ...options });
+  // A group of its own, so that the helpers of the browser can be ended with it.
+  const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true, ...options });
   child.output = '';
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => { child.output += data; });
   child.ended = new Promise((resolve) => child.on('exit', resolve));
@@ -305,14 +306,24 @@ async function main() {
     await laptop.run("document.getElementById('conn-dot').className")], [true, 'dot off']);
 }
 
+const end = (child, signal) => { try { process.kill(-child.pid, signal); } catch (_) { /* gone */ } };
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    for (const child of children) end(child, 'SIGKILL');
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    process.exit(1);
+  });
+}
+
 let status = 0;
 try {
   await main();
 } catch (error) {
   failures.push(String(error.stack || error));
 } finally {
-  for (const child of children) child.kill('SIGTERM');
+  for (const child of children) end(child, 'SIGTERM');
   await Promise.race([Promise.all(children.map((child) => child.ended)), sleep(5000)]);
+  for (const child of children) end(child, 'SIGKILL');
   rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 if (failures.length) {
