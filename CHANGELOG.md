@@ -11,6 +11,11 @@ A new back end and a new interface. What the pages show can now be relied on.
 - **Changes need a key.** `sudo rackdash key --new` makes one for phones and
   computers. A touchscreen installed by the installer gets its own during the
   update and needs no typing. Reading is as open as before.
+- **Changes from another device use a second, encrypted address**,
+  `https://<your-pi>:8443/`. The key is not accepted at the plain one, which stays for
+  viewing. Each browser warns once about the certificate.
+- **The key of the fan program travels encrypted**, and only to the server whose
+  certificate you confirmed: `rackdash pin --fan --renew`.
 - **The certificate of the Proxmox server is checked** before the key is sent, on
   every connection. The installer shows its fingerprint once and stores it.
 - **The installer takes no key on its command line.** It asks for it, or reads

@@ -21,7 +21,7 @@ import time
 from testkit import (ROOT, Clock, FakeServer, certificate, check, fan_state, folder, pve_answers,
                      settings_file, wait_until)
 
-from rackdash import __version__, config as cfg, guard, kiosk, transport, watchdog
+from rackdash import __version__, __main__ as main_module, config as cfg, guard, kiosk, transport, watchdog
 from rackdash.access import AccessFile, path_for
 from rackdash.collector import Collector
 from rackdash.httpd import Heartbeat, make_server, serve_forever
@@ -101,7 +101,7 @@ def test_service_routes():
         check("no secret and no hash in any answer",
               [s for s in ("demo-pve-secret", "demo-fan-key", "scrypt", key) if s in text], [])
         check("the page knows that changes are locked", state["access"],
-              {"locked": True, "key_exists": True})
+              {"locked": True, "key_exists": True, "private": True, "secure_port": None})
         for path, expected in (("/api/live", 200), ("/api/config", 200), ("/api/rrd?timeframe=day", 200),
                                ("/api/rrd?timeframe=decade", 400), ("/api/guest/lxc/101", 200),
                                ("/api/guest/root/1", 400), ("/api/guest/qemu/abc", 400),
@@ -350,6 +350,24 @@ def test_service_commands():
                                                  bool(access.fingerprint(pve.url))), (0, True))
             check("--check: all well", _command(path, "--check")[0], 0)
             check("no key was sent before that", pve.saw("demo-pve-secret"))
+
+            fan = {"fanctl": {"url": f"http://localhost:{pve.port}"}}
+            real, transport.request_json = transport.request_json, lambda *_a, **_k: {
+                "auth": {"secure_port": pve.port}}
+            try:
+                check("the encrypted address of the fan program is found",
+                      main_module._fan_address(fan["fanctl"]["url"]), f"https://localhost:{pve.port}")
+                transport.request_json = lambda *_a, **_k: {"version": "1.7.1"}
+                check("version 1 has none", main_module._fan_address("http://192.0.2.10:8899"), "")
+            finally:
+                transport.request_json = real
+            check("an encrypted one is asked itself",
+                  main_module._fan_address("https://192.0.2.10:8900"), "https://192.0.2.10:8900")
+            _command(path, "configure", "--fanctl", pve.url)
+            check("pin --fan: stored beside the other", (
+                _command(path, "pin", "--fan", "--renew", "--fingerprint", pin)[0],
+                bool(access.fingerprint(pve.url, "fanctl")), bool(access.fingerprint(pve.url))),
+                (0, True, True))
 
             before = access.key_hash()
             code, out, err = _command(path, "key", "--new")

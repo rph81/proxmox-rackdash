@@ -141,7 +141,8 @@ ssh -L 8081:127.0.0.1:8081 <your-pi>     # then open http://127.0.0.1:8081/
 sudo ./uninstall.sh --trial              # and away again
 ```
 
-The trial has its own commands, for example `sudo rackdash-trial key --new`. It
+Its encrypted address uses port 8444. The trial has its own commands, for example
+`sudo rackdash-trial key --new`. It
 reads the same servers, and a manual fan speed set there is real.
 
 **Coming from version 1:**
@@ -244,7 +245,8 @@ arrow keys. When the time is
 over the fan follows its curve again by itself; **Curve** ends it earlier.
 
 This needs the key of the fan program, stored with RackDash:
-`sudo ./install.sh --fan-key-file FILE`. The key belongs to one address: when the
+`sudo ./install.sh --fan-key-file FILE`, and its
+[certificate](#access-control). The key belongs to one address: when the
 address of the fan program is changed, it is dropped and has to be entered again.
 
 With a version 1 of the fan program a manual speed is not offered, because it
@@ -350,7 +352,9 @@ because it holds the Proxmox key.
 ```jsonc
 {
   "http": {
-    "bind": "127.0.0.1", "port": 8080,
+    "bind": "127.0.0.1",
+    "port": 8080,               // for viewing
+    "tls_port": 8443,           // encrypted, for changes from other devices
     "allowed_names": []         // further names this page may be opened with
   },
   "proxmox": {
@@ -392,7 +396,7 @@ one. "Saved" is said only after it is on the disk. Next to it:
 |---|---|
 | `config.json.bak` | The last good copy. It takes over when the file is damaged or missing. |
 | `config.json.damaged-<time>` | A file that could not be read, kept as it was. The screen says so. |
-| `access.json` | Hashes of the RackDash keys and the fingerprint of the Proxmox server. Written only by the command line. |
+| `access.json` | Hashes of the RackDash keys and the fingerprints of the Proxmox server and the fan program. Written only by the command line. |
 
 After an edit by hand: `sudo systemctl restart rackdash`.
 
@@ -421,7 +425,15 @@ internet.
 sudo rackdash key --new        # shown once; only a hash is stored
 ```
 
-Enter it when the page asks for it. *Remember this device* keeps the browser
+From another device, changes are made at `https://<your-pi>:8443/`. The plain address
+is only for viewing and does not accept a key, so nobody can read it on the
+network; *Unlock this device* leads to the encrypted one. RackDash makes its
+certificate itself and renews it before it ends. Each browser warns once,
+because no public authority can vouch for a device at home. Compare the
+fingerprint in the browser with the one that `sudo rackdash certificate` shows,
+then go on.
+
+Enter the key when the page asks for it. *Remember this device* keeps the browser
 unlocked for 180 days. A new key ends every session of the old one.
 
 **The touchscreen** has its own key, so nobody ever types one there. The
@@ -431,7 +443,7 @@ installer again. If the screen says that it is locked, restart it with
 `sudo systemctl restart rackdash-kiosk`.
 
 These can only be changed on the Pi, never over the network, even with the key:
-the address and port of RackDash, the address, key and certificate of the Proxmox
+the address and ports of RackDash, the address, key and certificate of the Proxmox
 server, and the RackDash keys. Stored keys are never shown.
 
 **The certificate of the Proxmox server.** When it was renewed, the screen says
@@ -443,6 +455,17 @@ sudo rackdash pin --renew      # store the present one, after confirmation
 ```
 
 If you did not renew it, find out why it is different first.
+
+**The certificate of the fan program.** The key of corsair-fanctl 2 is sent only to
+its encrypted address, and only to a server with the confirmed certificate. The
+installer asks for that once. Compare the fingerprint with the one that
+`corsair-fanctl web` shows on the server. Later, or after it was renewed:
+
+```bash
+sudo rackdash pin --fan --renew
+```
+
+Reading the fans needs neither a key nor this certificate.
 
 The page is found under the IP addresses of the Pi, `localhost` and its host name.
 Another name, for example behind a reverse proxy, belongs in
@@ -464,7 +487,8 @@ Another name, for example behind a reverse proxy, belongs in
 | `POST` | `/api/refresh` 🔑 | Ask every source now |
 | `POST` | `/api/unlock`, `/api/lock` | Exchange the key for a session, and end it |
 
-🔑 needs `Authorization: Bearer <key>` or a session. Changes must be JSON.
+🔑 needs `Authorization: Bearer <key>` or a session, and the encrypted address unless
+the request comes from the Pi itself. Changes must be JSON.
 
 In `/api/state`:
 
@@ -563,7 +587,8 @@ rackdash/
   config.py      defaults, checks of every value, what a request may change
   settings.py    the settings file: copy, damaged files, revisions
   files.py       private files, written and read without following links
-  access.py      hashes of the keys, fingerprint of the Proxmox server
+  access.py      hashes of the keys, fingerprints of the other servers
+  certificate.py the encrypted address and its certificate
   transport.py   one HTTP request: certificate, redirects, complete answers
   proxmox.py     Proxmox VE API client and response shaping
   fanctl.py      corsair-fanctl client, versions 1 and 2

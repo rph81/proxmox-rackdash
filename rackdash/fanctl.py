@@ -33,12 +33,32 @@ class FanctlError(SourceError):
     """Raised when the fan program cannot be reached or refuses a request."""
 
 
+def secure_port(state) -> int | None:
+    """The port of the encrypted address, from the answer to /api/state."""
+    auth = state.get("auth") if isinstance(state, dict) else None
+    port = auth.get("secure_port") if isinstance(auth, dict) else None
+    return port if type(port) is int and 0 < port < 65536 else None
+
+
+def secure_address(host: str, port: int) -> str:
+    return f"https://{f'[{host}]' if ':' in host else host}:{port}"
+
+
 class Fanctl:
-    def __init__(self, url: str, token: str = "", timeout: float = 5.0):
+    """Reading uses the address in the settings. The key is sent only over an
+    encrypted connection to the server whose certificate was confirmed on this
+    device, or within this machine. Version 1 has no encryption and gets it as
+    before, unless a certificate is stored."""
+
+    def __init__(self, url: str, token: str = "", timeout: float = 5.0, pin=lambda: ""):
+        """`pin` returns the confirmed fingerprint, or "" ."""
         self.url = (url or "").rstrip("/")
         self.token = token or ""
         self.timeout = timeout
         self._key_for_reading = False
+        self._pin = pin
+        self._version_1 = False
+        self._secure_port: int | None = None
 
     @property
     def configured(self) -> bool:
@@ -48,6 +68,8 @@ class Fanctl:
         payload = self._read("/api/state")
         if not isinstance(payload, dict):
             raise FanctlError("The fan program sent an unexpected answer")
+        self._version_1 = "api" not in payload
+        self._secure_port = secure_port(payload)
         return payload
 
     def history(self, since: float, points: int = 400) -> list:
@@ -86,7 +108,7 @@ class Fanctl:
         try:
             return self._send(path, with_key=self._key_for_reading)
         except transport.TransportError as exc:
-            if exc.status != 401 or self._key_for_reading or not self.token:
+            if exc.status != 401 or self._key_for_reading or not self.token or self._pin():
                 raise FanctlError(self._explain(exc)) from exc
         try:
             payload = self._send(path, with_key=True)
@@ -95,21 +117,52 @@ class Fanctl:
         self._key_for_reading = True
         return payload
 
-    def _change(self, path: str, body: dict):
+    def obstacle(self) -> str | None:
+        """Why the key cannot be sent now, or None."""
         try:
-            return self._send(path, with_key=True, method="POST", body=body)
+            self._private()
+        except FanctlError as exc:
+            return str(exc)
+        return None
+
+    def _private(self) -> tuple[str, dict]:
+        """The address for the key, and how its server is recognised."""
+        try:
+            scheme, host, _port, _path = transport.split_base(self.url)
+        except transport.TransportError as exc:
+            raise FanctlError(self._explain(exc)) from exc
+        pin = self._pin()
+        checked = {"verify": False, "fingerprint": pin}
+        if scheme == "https":
+            return self.url, checked if pin else {}
+        if transport.is_loopback_host(host) or (self._version_1 and not pin):
+            return self.url, {}
+        if not self._secure_port:
+            raise FanctlError("The fan program does not offer its encrypted address now")
+        if not pin:
+            raise FanctlError("The certificate of the fan program is not confirmed yet. "
+                              "On the RackDash device run: sudo rackdash pin --fan --renew")
+        return secure_address(host, self._secure_port), checked
+
+    def _change(self, path: str, body: dict):
+        base, how = self._private()
+        try:
+            return self._send(path, with_key=True, method="POST", body=body, base=base, **how)
         except transport.TransportError as exc:
             raise FanctlError(self._explain(exc)) from exc
 
-    def _send(self, path: str, with_key: bool, method: str = "GET", body: dict | None = None):
+    def _send(self, path: str, with_key: bool, method: str = "GET", body: dict | None = None,
+              base: str = "", **how):
         if not self.configured:
             raise FanctlError("The address of the fan program is not set")
         headers = {}
         if with_key and self.token:
             # Both versions read the first; the second is what version 1 documents.
             headers = {"Authorization": f"Bearer {self.token}", "X-Auth-Token": self.token}
-        return transport.request_json(self.url, path, method=method, body=body,
-                                      headers=headers, timeout=self.timeout)
+        if not base and self.url.startswith("https:") and self._pin():
+            how = {"verify": False, "fingerprint": self._pin()}
+        return transport.request_json(base or self.url, path, method=method, body=body,
+                                      headers=headers, timeout=self.timeout, **how)
 
     def _explain(self, exc: transport.TransportError) -> str:
         if exc.kind == "status":

@@ -1,6 +1,6 @@
 /* What every page needs: the state, reading, changing and a few texts. */
 
-import { confirmDialog, dialog, h, button, isNumber, server, ServerError, setLook, toast } from './neu.js';
+import { confirmDialog, dialog, encryptedAddress, h, button, isNumber, server, ServerError, setLook, toast } from './neu.js';
 
 export const kiosk = new URLSearchParams(location.search).get('kiosk') === '1';
 
@@ -54,6 +54,7 @@ async function unlockScreen() {
 export const link = server({
   keyText: 'Changes need the RackDash key. It is made on the RackDash device with “sudo rackdash key --new”.',
   onaccess: (open) => { if (state.snapshot?.access) state.snapshot.access.locked = !open; },
+  elsewhere: () => encryptedAddress(state.snapshot?.access),
   own: unlockScreen,
 });
 /** The screen unlocks itself as soon as its program answers. A refusal is final. */

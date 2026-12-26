@@ -6,6 +6,8 @@
     rackdash key --kiosk FILE    make the key of the built-in touchscreen
     rackdash pin --show          the stored and the present Proxmox certificate
     rackdash pin --renew         store the present one after confirmation
+    rackdash pin --fan --renew   the same for the fan program
+    rackdash certificate         the certificate of this dashboard
     rackdash configure ...       write settings (used by the installer)
 """
 
@@ -19,7 +21,8 @@ import sys
 import threading
 import time
 
-from . import __version__, config as config_module, files, guard, transport, watchdog
+from . import (__version__, certificate, config as config_module, fanctl, files, guard,
+               transport, watchdog)
 from .access import AccessFile, path_for
 from .collector import Collector
 from .httpd import make_server, serve_forever
@@ -130,15 +133,35 @@ COMPARE = """Compare it with the one Proxmox shows: in its web page under the se
 System > Certificates (pveproxy-ssl.pem if there is one, otherwise pve-ssl.pem)."""
 
 
+COMPARE_FAN = """Compare it with the one that this command shows on the server of the fan
+program: sudo corsair-fanctl web"""
+
+
+def _fan_address(url: str) -> str:
+    """The encrypted address of the fan program, "" when it has none."""
+    scheme, host, _port, _path = transport.split_base(url)
+    if scheme == "https":
+        return url
+    port = fanctl.secure_port(transport.request_json(url, "/api/state"))
+    return fanctl.secure_address(host, port) if port else ""
+
+
 def _pin(args) -> int:
-    host = Settings(args.config, read_only=True).config["proxmox"]["host"]
+    server = "fanctl" if args.fan else "proxmox"
+    host = Settings(args.config, read_only=True).config[server]["url" if args.fan else "host"]
     access = AccessFile(path_for(args.config))
     if not host:
-        print("The Proxmox address is not set.", file=sys.stderr)
+        print(f"The address of {'the fan program' if args.fan else 'Proxmox'} is not set.",
+              file=sys.stderr)
         return BROKEN
-    stored = access.fingerprint(host)
+    stored = access.fingerprint(host, server)
     try:
-        present = transport.read_fingerprint(host)
+        address = _fan_address(host) if args.fan else host
+        if not address:
+            print("The fan program has no encrypted address: it is version 1, or it cannot "
+                  "offer one now.", file=sys.stderr)
+            return NO_ANSWER
+        present = transport.read_fingerprint(address)
     except transport.TransportError as exc:
         present = ""
         print(f"{host} did not show a certificate: {exc}", file=sys.stderr)
@@ -158,7 +181,7 @@ def _pin(args) -> int:
         print("Nothing to do.")
         return OK
     elif not args.yes:
-        print("\n" + COMPARE)
+        print("\n" + (COMPARE_FAN if args.fan else COMPARE))
         if not sys.stdin.isatty():
             print("Run this in a terminal to confirm it, or give --fingerprint.", file=sys.stderr)
             return BROKEN
@@ -166,9 +189,19 @@ def _pin(args) -> int:
                 not in ("y", "yes"):
             print("Nothing was stored.")
             return BROKEN
-    access.set_fingerprint(host, present)
+    access.set_fingerprint(host, present, server)
     print("Stored. The key is sent only to a server with this certificate.")
     return OK
+
+
+def _certificate(args) -> int:
+    # As in the service: /etc/rackdash belongs to /var/lib/rackdash.
+    name = os.path.basename(os.path.dirname(os.path.abspath(args.config)))
+    digits = certificate.fingerprint(args.state_dir or os.path.join("/var/lib", name))
+    port = Settings(args.config, read_only=True).config["http"]["tls_port"]
+    print(f"Port of the encrypted address: {port}\nSHA-256: "
+          + (certificate.show(digits) if digits else "none yet; the service makes it at its start"))
+    return OK if digits else NO_ANSWER
 
 
 def _read_secret(source: str) -> str:
@@ -197,7 +230,8 @@ def _configure(args) -> int:
         for section, field, value in (
                 ("proxmox", "host", args.pve), ("proxmox", "node", args.node),
                 ("proxmox", "token_id", args.token_id), ("proxmox", "token_secret", secret),
-                ("fanctl", "url", args.fanctl), ("http", "port", args.port)):
+                ("fanctl", "url", args.fanctl), ("http", "port", args.port),
+                ("http", "tls_port", args.tls_port)):
             if value is not None:
                 patch[section][field] = value
         if args.homeassistant is not None:
@@ -222,16 +256,21 @@ def _configure(args) -> int:
     print(f"  Proxmox:        {cfg['proxmox']['host'] or '(not set)'}")
     print(f"  Fan program:    {cfg['fanctl']['url'] or '(not set)'}")
     print(f"  Home Assistant: {cfg['homeassistant']['url'] or '(not set)'}")
-    print(f"  Port:           {cfg['http']['port']}")
+    print(f"  Ports:          {cfg['http']['port']} for viewing, "
+          f"{cfg['http']['tls_port']} encrypted")
     return OK
 
 
 def _ask(args) -> int:
     """Small questions of the installer, answered from the settings."""
     cfg = Settings(args.config, read_only=True).config
-    pve = cfg["proxmox"]
+    pve, fan = cfg["proxmox"], cfg["fanctl"]
     print({
         "port": cfg["http"]["port"],
+        "tls-port": cfg["http"]["tls_port"],
+        "needs-fan-pin": int(bool(fan["enabled"] and fan["url"]) and not transport.is_loopback_host(
+            transport.split_base(fan["url"])[1])
+            and not AccessFile(path_for(args.config)).fingerprint(fan["url"], "fanctl")),
         "bind": cfg["http"]["bind"],
         "has-token": int(bool(pve["host"] and pve["token_id"] and pve["token_secret"])),
         "needs-pin": int(pve["host"].startswith("https://") and not pve["verify_tls"]
@@ -294,7 +333,8 @@ def _serve(args) -> int:
         while server is None and not done.is_set():
             try:
                 server = make_server(collector, bind, port, health=problem,
-                                     state_dir=os.environ.get("STATE_DIRECTORY") or None)
+                                     state_dir=os.environ.get("STATE_DIRECTORY") or None,
+                                     tls_port=args.tls_port)
             except OSError as exc:
                 LOG.error("cannot listen on %s:%s: %s; trying again in %g s",
                           bind, port, exc, BIND_RETRY_SECONDS)
@@ -302,6 +342,8 @@ def _serve(args) -> int:
         if server is not None:
             web = serve_forever(server)
             LOG.info("version %s, listening on http://%s:%s/", __version__, bind, port)
+            if server.encrypted:
+                server.encrypted.start()
             watchdog.notify("READY=1")
             guardian.start()
             done.wait()
@@ -309,6 +351,8 @@ def _serve(args) -> int:
         watchdog.notify("STOPPING=1")
         guardian.stop()
         if server is not None:
+            if server.encrypted:
+                server.encrypted.stop()
             server.shutdown()
             server.server_close()
         collector.stop()
@@ -323,6 +367,7 @@ def _parser() -> argparse.ArgumentParser:
                         help=f"settings file (default: {DEFAULT_CONFIG_PATH})")
     parser.add_argument("--bind", help="listen on this address instead of the one in the settings")
     parser.add_argument("--port", type=int, help="listen on this port instead")
+    parser.add_argument("--tls-port", type=int, help="the same for the encrypted address")
     parser.add_argument("--log-level", default="info",
                         choices=["debug", "info", "warning", "error"])
     parser.add_argument("--check", action="store_true",
@@ -340,7 +385,12 @@ def _parser() -> argparse.ArgumentParser:
                        help="the key of the touchscreen stops working")
     key.set_defaults(run=_key)
 
-    pin = commands.add_parser("pin", help="the certificate of the Proxmox server")
+    own = commands.add_parser("certificate", help="the certificate of this dashboard")
+    own.add_argument("--state-dir", help=argparse.SUPPRESS)
+    own.set_defaults(run=_certificate)
+
+    pin = commands.add_parser("pin", help="the certificate of Proxmox or of the fan program")
+    pin.add_argument("--fan", action="store_true", help="that of the fan program")
     what = pin.add_mutually_exclusive_group(required=True)
     what.add_argument("--show", action="store_true", help="show the stored and the present one")
     what.add_argument("--renew", action="store_true", help="store the present one")
@@ -358,10 +408,12 @@ def _parser() -> argparse.ArgumentParser:
     configure.add_argument("--homeassistant", help="address of a Home Assistant dashboard")
     # Its own name: the top-level --port only overrides, this one is stored.
     configure.add_argument("--http-port", dest="port", type=int, help="port of this dashboard")
+    configure.add_argument("--tls-port", type=int, help="port of its encrypted address")
     configure.set_defaults(run=_configure)
 
     ask = commands.add_parser("ask")
-    ask.add_argument("what", choices=["port", "bind", "has-token", "needs-pin", "has-key"])
+    ask.add_argument("what", choices=["port", "tls-port", "bind", "has-token", "needs-pin",
+                                     "needs-fan-pin", "has-key"])
     ask.set_defaults(run=_ask)
 
     health = commands.add_parser("health")

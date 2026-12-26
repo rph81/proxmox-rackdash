@@ -6,7 +6,8 @@ corsair-fanctl.  This file only says what RackDash answers.
 
 Reading is open to whoever can reach the port.  Every change needs a key: the
 RackDash key, or the touchscreen's own key, which its launcher hands to the
-page.  A request from this machine is not trusted for that reason alone,
+page.  A key is accepted only at the encrypted address (https, a port of its
+own) and on this machine.  A request from this machine is not trusted for that reason alone,
 because a reverse proxy on it would lend that trust to all its visitors.
 """
 
@@ -15,10 +16,12 @@ from __future__ import annotations
 import logging
 import os
 import posixpath
+import socket
 import threading
 import time
 
 from . import __version__, config as config_module
+from .certificate import Certificate, Encrypted, local_addresses
 from .guard import (Access, Guard, GuardedHandler, HostRules, Refused, Sessions,
                     content_security_policy, make_server as guarded_server)
 from .settings import Conflict, SettingsError
@@ -50,6 +53,7 @@ class Handler(GuardedHandler):
     collector = None                      # injected by make_server()
     web_root = WEB_ROOT
     health = staticmethod(lambda: None)
+    encrypted: Encrypted | None = None
 
     def respond(self, request) -> None:
         path = posixpath.normpath(request.path)
@@ -101,7 +105,7 @@ class Handler(GuardedHandler):
 
         if route == ["unlock"] and request.method == "POST":
             headers = self.guard.access.unlock(request.body.get("key"), request.address,
-                                               request.body.get("remember") is True)
+                                               request.body.get("remember") is True, request.secure)
             self.send_json({"ok": True}, headers=headers)
             return
         if route == ["lock"] and request.method == "POST":
@@ -124,7 +128,8 @@ class Handler(GuardedHandler):
             locked = not access.permits(request.headers, request.address)
         except Refused:                   # reading stays open, whatever was sent
             locked = True
-        return {"locked": locked, "key_exists": access.has_key()}
+        return {"locked": locked, "key_exists": access.has_key(), "private": request.private,
+                "secure_port": self.encrypted.port if self.encrypted else None}
 
     def _change_settings(self, request) -> None:
         """`revision` says which settings the change was based on. "Saved" is
@@ -176,8 +181,11 @@ class Heartbeat:
 
 def make_server(collector, bind: str, port: int, web_root: str = WEB_ROOT, *,
                 state_dir: str | None = None, health=None,
-                receive_seconds: float = 15.0):
-    """`health` returns a reason when the program is not working, or None."""
+                receive_seconds: float = 15.0, tls_port: int | None = None):
+    """The server for viewing. Its `encrypted` starts and stops the one for changes.
+
+    `health` returns a reason when the program is not working, or None.
+    """
 
     def policy() -> str:
         # The only thing ever framed is the configured Home Assistant page, and
@@ -194,13 +202,24 @@ def make_server(collector, bind: str, port: int, web_root: str = WEB_ROOT, *,
         # may run next to the installed version.
         access=Access(collector.access.key_hash, cookie=f"rackdash_{port}", sessions=sessions,
                       no_key_hint=NO_KEY_HINT, extra_hashes=collector.access.extra_hashes),
-        receive_seconds=receive_seconds, content_policy=policy)
-    handler = type("RackDash", (Handler,), {
+        receive_seconds=receive_seconds, content_policy=policy, private_only=True)
+    handler_type = type("RackDash", (Handler,), {
         "collector": collector,
         "web_root": os.path.abspath(web_root),
         "health": staticmethod(health or (lambda: None)),
     })
-    server = guarded_server(bind, port, handler, guard)
+    server = guarded_server(bind, port, handler_type, guard)
+    if state_dir:
+        def names() -> list:
+            return [socket.gethostname(), *sorted(guard.hosts.own),
+                    *collector.config["http"]["allowed_names"], *local_addresses()]
+
+        def build(tls):
+            chosen = collector.config["http"]["tls_port"] if tls_port is None else tls_port
+            return guarded_server(bind, chosen, handler_type, guard, tls)
+
+        handler_type.encrypted = Encrypted(Certificate(state_dir, names), build)
+    server.encrypted = handler_type.encrypted
     server.heartbeat = Heartbeat()
     server.service_actions = server.heartbeat.beat     # called by the accepting loop
     return server

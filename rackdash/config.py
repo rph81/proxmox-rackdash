@@ -55,7 +55,8 @@ def default_config() -> dict:
         "version": 2,
         # `allowed_names` are further host names this page may be opened under,
         # besides the IP address and the host name of this machine.
-        "http": {"bind": "127.0.0.1", "port": 8080, "allowed_names": []},
+        # `port` is for viewing, `tls_port` is encrypted and for changes.
+        "http": {"bind": "127.0.0.1", "port": 8080, "tls_port": 8443, "allowed_names": []},
         "proxmox": {
             "host": "",                    # https://192.0.2.10:8006
             "node": "",                    # blank = first node the API reports
@@ -262,6 +263,9 @@ def normalize(raw: Any) -> dict:
     bind = http_raw.get("bind")
     cfg["http"]["bind"] = bind if isinstance(bind, str) and bind.strip() else cfg["http"]["bind"]
     cfg["http"]["port"] = _int(http_raw.get("port"), 1, 65535, cfg["http"]["port"])
+    cfg["http"]["tls_port"] = _int(http_raw.get("tls_port"), 1, 65535, cfg["http"]["tls_port"])
+    if cfg["http"]["tls_port"] == cfg["http"]["port"]:
+        cfg["http"]["tls_port"] += 1 if cfg["http"]["port"] < 65535 else -1
     names = http_raw.get("allowed_names")
     if isinstance(names, list):
         cfg["http"]["allowed_names"] = [n.strip().lower()[:253] for n in names

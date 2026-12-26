@@ -1,7 +1,7 @@
 """What only the machine itself may decide: the RackDash key, the key of the
-built-in touchscreen and which Proxmox certificate is the right one.
+built-in touchscreen and which certificates are the right ones.
 
-Both live in `access.json` next to the settings.  They are kept apart from
+They live in `access.json` next to the settings.  They are kept apart from
 `config.json` for two reasons: nothing that arrives over the network is ever
 written here, and the command line can change them while the service runs; the
 service notices the new file by itself.
@@ -82,18 +82,18 @@ class AccessFile:
     def set_kiosk_hash(self, value: str | None) -> None:
         self._write(kiosk_hash=value)
 
-    # -- the Proxmox certificate --------------------------------------------
+    # -- the certificates of Proxmox and of the fan program ------------------
 
-    def fingerprint(self, host: str) -> str:
+    def fingerprint(self, host: str, server: str = "proxmox") -> str:
         """The stored fingerprint for `host`, or "".
 
         It is stored together with the address, so that a changed address is
         an unknown server and not one that merely looks different.
         """
-        pin = self._read().get("proxmox")
+        pin = self._read().get(server)
         if not isinstance(pin, dict) or not host or pin.get("host") != host:
             return ""
         return clean_fingerprint(pin.get("sha256"))
 
-    def set_fingerprint(self, host: str, digits: str) -> None:
-        self._write(proxmox={"host": host, "sha256": digits, "stored": int(time.time())})
+    def set_fingerprint(self, host: str, digits: str, server: str = "proxmox") -> None:
+        self._write(**{server: {"host": host, "sha256": digits, "stored": int(time.time())}})

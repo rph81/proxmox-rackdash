@@ -111,10 +111,10 @@ class Collector:
                                verify_tls=cfg["verify_tls"], timeout=cfg["timeout"],
                                fingerprint=lambda: self.access.fingerprint(cfg["host"]))
 
-    @staticmethod
-    def _make_fanctl(config: dict) -> fanctl_module.Fanctl:
+    def _make_fanctl(self, config: dict) -> fanctl_module.Fanctl:
         cfg = config["fanctl"]
-        return fanctl_module.Fanctl(cfg["url"], cfg["token"], timeout=cfg["timeout"])
+        return fanctl_module.Fanctl(cfg["url"], cfg["token"], timeout=cfg["timeout"],
+                                    pin=lambda: self.access.fingerprint(cfg["url"], "fanctl"))
 
     def _make_sources(self) -> list:
         pve_interval = lambda: self.config["proxmox"]["interval"]     # noqa: E731
@@ -563,8 +563,7 @@ class Collector:
         faults.sort(key=lambda f: (f["level"] != "bad", f["since"] or 0))
         return faults
 
-    @staticmethod
-    def _manual(config: dict, temps: dict) -> dict:
+    def _manual(self, config: dict, temps: dict) -> dict:
         """Whether the page may offer a manual speed, and if not, why."""
         api = temps["api"]
         if api is None:
@@ -576,7 +575,7 @@ class Collector:
         elif not config["fanctl"]["token"]:
             reason = "The key of the fan program is not stored"
         else:
-            reason = None
+            reason = self._fanctl.obstacle()
         return {"offered": reason is None, "reason": reason,
                 "max_seconds": fanctl_module.MANUAL_MAX_SECONDS}
 

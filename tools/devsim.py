@@ -37,6 +37,7 @@ import math
 import os
 import random
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -638,7 +639,7 @@ class FakeFanctl(BaseHTTPRequestHandler):
                 "api": SWITCHES["api"], "version": "2.0.0", "loop_age": 0.5, "revision": "devsim",
                 "limits": {
                     "drive": {"name": "Drives", "warn": 60, "full": 66, "reported": 74},
-                    "processor": {"name": "Processor", "warn": 80, "full": 88, "reported": 100},
+                    "processor": {"name": "Processor", "warn": 85, "full": 88, "reported": 100},
                     "nvme": {"name": "NVMe drives", "warn": 70, "full": 77, "reported": 85},
                     "other": {"name": "Other sensors", "warn": 75, "full": 85, "reported": None}},
                 "alarms": [{"id": f"fan-{i}-stopped", "level": "bad", "since": since, "fan": i,
@@ -677,6 +678,7 @@ def run() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080, help="dashboard port")
     parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--tls-port", type=int, help="its encrypted address (default: port + 100)")
     parser.add_argument("--pve-port", type=int, default=18006)
     parser.add_argument("--fan-port", type=int, default=18899)
     parser.add_argument("--config", default=None)
@@ -725,8 +727,11 @@ def run() -> int:
     AccessFile(path_for(config_path)).set_key_hash(guard.hash_key(KEY))
 
     try:
-        return main(["--config", config_path, "--bind", args.bind,
-                     "--port", str(args.port), "--log-level", args.log_level])
+        with tempfile.TemporaryDirectory() as state:
+            os.environ["STATE_DIRECTORY"] = state
+            return main(["--config", config_path, "--bind", args.bind, "--port", str(args.port),
+                         "--tls-port", str(args.tls_port or args.port + 100),
+                         "--log-level", args.log_level])
     finally:
         stop.set()
 

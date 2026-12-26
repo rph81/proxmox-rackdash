@@ -17,7 +17,8 @@
 #   --fanctl URL            address of corsair-fanctl
 #   --fan-key-file FILE     file with the key of corsair-fanctl
 #   --homeassistant URL     add a page with this Home Assistant dashboard
-#   --port N                port of the dashboard (default: 8080)
+#   --port N                port of the dashboard, for viewing (default: 8080)
+#   --tls-port N            encrypted port, for changes (default: 8443)
 #   --kiosk                 also start a full-screen browser on this device
 #   --kiosk-user NAME       the user that browser runs as
 #
@@ -43,7 +44,7 @@ die()  { printf '\033[1;31merror\033[0m %s\n' "$*" >&2; exit 1; }
 
 # --------------------------------------------------------------------- options
 
-PORT="" PVE_HOST="" PVE_NODE="" TOKEN_ID="" TOKEN_FILE="" FINGERPRINT=""
+PORT="" TLS_PORT="" PVE_HOST="" PVE_NODE="" TOKEN_ID="" TOKEN_FILE="" FINGERPRINT=""
 FANCTL_URL="" FAN_KEY_FILE="" HA_URL="" KIOSK_USER=""
 WITH_KIOSK=0 TRIAL=0 ROLLBACK=0 TO=""
 
@@ -58,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --fan-key-file)    FAN_KEY_FILE="${2:?--fan-key-file needs a file}"; shift 2 ;;
     --homeassistant)   HA_URL="${2:?--homeassistant needs a URL}"; shift 2 ;;
     --port)            PORT="${2:?--port needs a value}"; shift 2 ;;
+    --tls-port)        TLS_PORT="${2:?--tls-port needs a value}"; shift 2 ;;
     --kiosk)           WITH_KIOSK=1; shift ;;
     --kiosk-user)      KIOSK_USER="${2:?--kiosk-user needs a name}"; WITH_KIOSK=1; shift 2 ;;
     --trial)           TRIAL=1; shift ;;
@@ -67,13 +69,14 @@ while [[ $# -gt 0 ]]; do
       die "a key on the command line can be seen by every user of this device.
       Leave --token-secret out: the installer asks for the key, or reads it
       from --token-file. A key that was used this way should be replaced." ;;
-    -h|--help)         sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help)         sed -n '2,31p' "$0"; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
 done
 
 [[ $EUID -eq 0 || -n "$DESTDIR" ]] || die "run as root (sudo ./install.sh ...)"
 [[ -z "$PORT" || "$PORT" =~ ^[0-9]{1,5}$ ]] || die "--port needs a number"
+[[ -z "$TLS_PORT" || "$TLS_PORT" =~ ^[0-9]{1,5}$ ]] || die "--tls-port needs a number"
 [[ $TRIAL -eq 0 || $WITH_KIOSK -eq 0 ]] || die "a trial does not touch the screen; leave --kiosk out"
 
 SERVICE=rackdash
@@ -199,6 +202,7 @@ command -v "$PYTHON" >/dev/null || die "python3 is required (apt install python3
 "$PYTHON" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
   || die "python 3.11 or newer is required"
 command -v systemctl >/dev/null || die "systemd is required"
+command -v openssl >/dev/null || die "openssl is required (apt install openssl)"
 
 VERSION="$("$PYTHON" -I "$SOURCE_DIR/bin/rackdash" --version)" || die "the program does not start"
 VERSION="${VERSION##* }"
@@ -265,7 +269,7 @@ if [[ $TRIAL -eq 1 ]] && ! as_service test -e "$DESTDIR$CONFIG"; then
   done
   # The key of the screen opens the installed version only.
   program_as_service key --revoke-kiosk >/dev/null
-  PORT=${PORT:-8081}
+  PORT=${PORT:-8081} TLS_PORT=${TLS_PORT:-8444}
 fi
 
 # What was running until now.
@@ -296,6 +300,7 @@ ARGS=() TOKEN="" FAN_KEY="" KEY=""
 [[ -z "$FANCTL_URL" ]] || ARGS+=(--fanctl "$FANCTL_URL")
 [[ -z "$HA_URL" ]]     || ARGS+=(--homeassistant "$HA_URL")
 [[ -z "$PORT" ]]       || ARGS+=(--http-port "$PORT")
+[[ -z "$TLS_PORT" ]]   || ARGS+=(--tls-port "$TLS_PORT")
 
 if [[ -n "$TOKEN_FILE" ]]; then
   if [[ "$TOKEN_FILE" == - ]]; then IFS= read -r TOKEN || true; else TOKEN="$(cat "$TOKEN_FILE")"; fi
@@ -334,6 +339,18 @@ if [[ $STATUS -eq 2 ]]; then
   die "the certificate was not confirmed; the installed version was not changed"
 elif [[ $STATUS -ne 0 ]]; then
   warn "the server does not answer now. Later, run: sudo $SERVICE pin --renew"
+fi
+
+# The same for the fan program, before its key is used for the first time.
+STATUS=0
+if [[ "$(program_as_service ask needs-fan-pin)" == 1 ]]; then
+  info "the certificate of the fan program"
+  if [[ -t 0 ]]; then
+    program_as_service pin --fan --renew || STATUS=$?
+  else
+    program_as_service pin --fan --renew --yes || STATUS=$?
+  fi
+  [[ $STATUS -eq 0 ]] || warn "not stored, so no fan can be set from here. Later, run: sudo $SERVICE pin --fan --renew"
 fi
 
 # ----------------------------------------------------------------------- units
@@ -428,6 +445,8 @@ fi
 
 echo
 echo "  Page:      http://127.0.0.1:${PORT}/   (on this device)"
+[[ "$(program_as_service ask bind)" =~ ^(127\.|localhost$|::1$) ]] \
+  || echo "  Changes:   https://THIS-DEVICE:$(program_as_service ask tls-port)/   (encrypted; the browser warns once)"
 echo "  Settings:  $CONFIG"
 echo "  Log:       journalctl -u $SERVICE -f"
 echo "  Check:     sudo $SERVICE --check"

@@ -146,6 +146,45 @@ def test_environment_is_ignored():
         check("the proxy saw nothing", proxy.requests, [])
 
 
+def test_fan_key_is_encrypted():
+    print("fans: the key travels encrypted only (13A)")
+    with folder() as tmp:
+        with FakeServer({"/api/fan/1/override": {"ok": True}, "/api/state": {}},
+                        tls=certificate(tmp, "fan")) as safe, FakeServer() as plain:
+            pin = transport.read_fingerprint(safe.url)
+            stored = {"pin": pin}
+            plain.answers = {"/api/state": {"api": 2, "auth": {"secure_port": safe.port}},
+                             "/api/fan/1/override": {"ok": True}, "/api/fan/1": {"ok": True}}
+            local, transport.is_loopback_host = transport.is_loopback_host, lambda _host: False
+            try:
+                client = fanctl.Fanctl(plain.url, "demo-fan-key", pin=lambda: stored["pin"])
+                refused("before the first answer nothing is sent", fanctl.FanctlError,
+                        lambda: client.manual(1, 50, 60), "encrypted address")
+                client.state()
+                check("ready", client.obstacle(), None)
+                client.manual(1, 50, 60)
+                check("the key went to the encrypted address only",
+                      (safe.saw("demo-fan-key"), plain.saw("demo-fan-key")), (True, False))
+                stored["pin"] = ""
+                check("without a confirmed certificate the page says what to do",
+                      "pin --fan --renew" in (client.obstacle() or ""))
+                safe.requests.clear()
+                stored["pin"] = "ab" * 32
+                refused("another certificate", fanctl.FanctlError, lambda: client.manual(1, 50, 60))
+                check("did not get the key", safe.saw("demo-fan-key"), False)
+                plain.answers["/api/state"] = {"version": "1.7.1"}
+                client.state()
+                refused("an answer like that of version 1 does not get the key out",
+                        fanctl.FanctlError, lambda: client.resume_curve(1), "encrypted address")
+                stored["pin"] = ""
+                client.resume_curve(1)
+                check("a real version 1 works as before", plain.saw("demo-fan-key"))
+            finally:
+                transport.is_loopback_host = local
+            client = fanctl.Fanctl(safe.url, "", pin=lambda: pin)
+            check("an encrypted address in the settings: also for reading", client.state(), {})
+
+
 def test_missing_sensors():
     print("fans: which sensor no longer answers (version 2 of the fan program)")
     lost = [{"id": "disk:any", "label": "Hottest drive", "since": 1.0, "last": 44.0},
