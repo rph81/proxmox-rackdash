@@ -66,6 +66,10 @@ def test_config_normalisation():
     check("bare sensor string accepted", hostile["fanctl"]["sensors"], ["cpro:temp1"])
     check("unknown surface falls back", hostile["ui"]["surface"], "dark")
     check("bad colour falls back", hostile["ui"]["accent"], "#0a84ff")
+    check("the standard blue of version 1 becomes the new one, a chosen colour stays",
+          [cfg.normalize({"ui": ui})["ui"]["accent"] for ui in (
+              {"theme": "midnight", "accent": "#4aa3ff"}, {"theme": "midnight", "accent": "#ff8800"},
+              {"surface": "dark", "accent": "#4aa3ff"})], ["#0a84ff", "#ff8800", "#4aa3ff"])
     check("temp max raised above min", hostile["ui"]["temp_max"], 90)
     check("dim level clamped", hostile["ui"]["dim_level"], 90)
     check("stop clamped and kept", hostile["ui"]["usage_stops"][-1], [100, "#ff0000"])
@@ -520,8 +524,8 @@ def test_documents():
           ("--privsep 1" in setup, "--roles PVEAuditor" in setup, "--privsep 0" in guide,
            "--tokens" in setup), (True, True, False, True))
     check("and no key on a command line", "--token-secret" in guide, False)
-    options = set(re.findall(r"^    (--[a-z-]+)[)|]", installer, re.M))
-    used = set(re.findall(r"(--[a-z-]+)", " ".join(re.findall(r"install\.sh[^`\n]*(?:\\\n[^`\n]*)*", guide))))
+    options = set(re.findall(r"^    (--[a-z][a-z0-9-]*)[)|]", installer, re.M))
+    used = set(re.findall(r"(--[a-z][a-z0-9-]*)", " ".join(re.findall(r"install\.sh[^`\n]*(?:\\\n[^`\n]*)*", guide))))
     check("every option in the guide exists", used - options - {"--trial"}, set())
     check("the change log starts with this version",
           re.search(r"^## \[(.*?)\]", read("CHANGELOG.md"), re.M)[1], __version__)

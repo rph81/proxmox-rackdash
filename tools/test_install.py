@@ -292,6 +292,10 @@ def test_install_update_from_version_1():
         check("and forward again", d.run("--rollback"), 0)
         check("with the settings of version 2", (d.ask(port).get("ok"), d.config()["ui"]["start_page"]),
               (True, "temps"))
+        # The way back to version 1 does not end with the next update.
+        check("a second update", d.run(), 0)
+        check("version 1 is still there", (d.run("--version-1"), d.ask(port).get("generation")), (0, 1))
+        check("again with its own settings", d.read("/etc/rackdash/config.json"), before)
 
 
 def test_install_failed_update():

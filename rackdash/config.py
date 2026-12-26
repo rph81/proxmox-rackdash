@@ -29,6 +29,7 @@ MAX_FAVORITES = 10
 DEFAULT_USAGE_STOPS = [[0, "#00cc50"], [55, "#ffc400"], [75, "#ff8800"], [90, "#ff2a1f"]]
 DEFAULT_TEMP_STOPS = [[30, "#00cc50"], [50, "#ffc400"], [65, "#ff8800"], [80, "#ff2a1f"]]
 DEFAULT_ACCENT = "#0a84ff"
+DEFAULT_ACCENT_V1 = "#4aa3ff"
 SURFACES = ("dark", "light", "auto")
 
 # The colour steps that came with the twelve themes of version 1.  Who used one
@@ -302,6 +303,8 @@ def normalize(raw: Any) -> dict:
     surface = ui_raw.get("surface")
     if surface is None and isinstance(ui_raw.get("theme"), str):       # from version 1
         surface = "light" if ui_raw["theme"] in LIGHT_THEMES_V1 else "dark"
+        if str(ui_raw.get("accent")).lower() == DEFAULT_ACCENT_V1:
+            ui_raw = {**ui_raw, "accent": DEFAULT_ACCENT}        # nobody has chosen it
     ui["surface"] = _one_of(surface, SURFACES, ui["surface"])
     ui["accent"] = _hex_colour(ui_raw.get("accent"), ui["accent"])
     ui["dial_color"] = _one_of(ui_raw.get("dial_color"), ("threshold", "accent"),

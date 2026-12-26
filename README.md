@@ -128,6 +128,9 @@ version 1, with the settings version 1 had:
 sudo ./install.sh --rollback
 ```
 
+Version 1 stays available, however many updates of version 2 follow:
+`sudo ./install.sh --version-1`.
+
 **Trial.** A new version can run next to the installed one, on port 8081, with
 a copy of the settings. The installed version and the touchscreen are not
 touched:
@@ -303,7 +306,8 @@ settings file.
 A fault is always red and always comes with a sign and a word, so it does not depend
 on telling colours apart.
 
-The accent colour of version 1 is kept, and so are steps that were changed by hand.
+An accent colour chosen in version 1 is kept, and so are steps that were changed by
+hand. Its standard blue becomes the new, stronger one.
 A light theme becomes the white surface, every other theme the black one. The
 themes and backdrops of version 1 no longer exist.
 

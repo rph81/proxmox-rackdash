@@ -24,6 +24,7 @@
 #   --trial                 install next to the present version, on port 8081,
 #                           with a copy of its settings and without the screen
 #   --rollback              return to the version that was installed before
+#   --version-1             return to version 1, also after several updates
 #
 set -euo pipefail
 umask 022
@@ -44,7 +45,7 @@ die()  { printf '\033[1;31merror\033[0m %s\n' "$*" >&2; exit 1; }
 
 PORT="" PVE_HOST="" PVE_NODE="" TOKEN_ID="" TOKEN_FILE="" FINGERPRINT=""
 FANCTL_URL="" FAN_KEY_FILE="" HA_URL="" KIOSK_USER=""
-WITH_KIOSK=0 TRIAL=0 ROLLBACK=0
+WITH_KIOSK=0 TRIAL=0 ROLLBACK=0 TO=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,11 +62,12 @@ while [[ $# -gt 0 ]]; do
     --kiosk-user)      KIOSK_USER="${2:?--kiosk-user needs a name}"; WITH_KIOSK=1; shift 2 ;;
     --trial)           TRIAL=1; shift ;;
     --rollback)        ROLLBACK=1; shift ;;
+    --version-1)       ROLLBACK=1 TO=v1; shift ;;
     --token-secret*)
       die "a key on the command line can be seen by every user of this device.
       Leave --token-secret out: the installer asks for the key, or reads it
       from --token-file. A key that was used this way should be replaced." ;;
-    -h|--help)         sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help)         sed -n '2,30p' "$0"; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
 done
@@ -170,10 +172,11 @@ show_log() { journalctl -u "$SERVICE" -n 25 --no-pager >&2 || true; }
 
 if [[ $ROLLBACK -eq 1 ]]; then
   FROM="$(name_of "$CURRENT")"
-  TO="$(name_of "$PREVIOUS")"
+  [[ "$TO" != v1 || "$FROM" != v1 ]] || die "version 1 is already in use"
+  [[ -n "$TO" ]] || TO="$(name_of "$PREVIOUS")"
   [[ -n "$FROM" && -n "$TO" && -d "$(path_of "$TO")" ]] \
     || die "there is no earlier version to return to"
-  info "returning from $FROM to $TO"
+  info "returning from version ${FROM#v} to version ${TO#v}"
   # The two generations have different settings files; each keeps its own.
   if [[ "$FROM" == v1 || "$TO" == v1 ]]; then
     save_config "$(path_of "$FROM")/config.json"
@@ -183,10 +186,10 @@ if [[ $ROLLBACK -eq 1 ]]; then
   link_to "$PREVIOUS" "$FROM"
   if ! works "$TO"; then
     show_log
-    die "version $TO does not run properly. Run --rollback again to return to $FROM."
+    die "version ${TO#v} does not run properly. Run --rollback again to return to version ${FROM#v}."
   fi
   [[ $TRIAL -eq 1 ]] || start_kiosk "$TO"
-  info "version $TO is running. --rollback again returns to $FROM."
+  info "version ${TO#v} is running. --rollback again returns to version ${FROM#v}."
   exit 0
 fi
 
@@ -403,7 +406,7 @@ fi
 DONE=1
 [[ -z "$OLD" ]] || link_to "$PREVIOUS" "$OLD"
 
-# Keep this version and the one before.
+# Keep this version and the one before. Version 1 is outside and always stays.
 for folder in "$HOME_DIR"/releases/*/; do
   folder="$(basename "$folder")"
   [[ "$folder" == "$NAME" || "$folder" == "$(name_of "$PREVIOUS")" ]] \
@@ -429,6 +432,9 @@ echo "  Settings:  $CONFIG"
 echo "  Log:       journalctl -u $SERVICE -f"
 echo "  Check:     sudo $SERVICE --check"
 [[ -z "$OLD" ]] || echo "  Go back:   sudo ./install.sh $([[ $TRIAL -eq 0 ]] || echo '--trial ')--rollback"
+if [[ $TRIAL -eq 0 && "$OLD" != v1 && -d "$HOME_DIR/v1" ]]; then
+  echo "  Version 1: sudo ./install.sh --version-1"
+fi
 echo
 if [[ "$(program_as_service ask has-token)" != 1 ]]; then
   warn "No Proxmox key is set yet. The README shows how to make a read-only one;"
