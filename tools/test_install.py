@@ -21,7 +21,7 @@ import time
 
 from testkit import ROOT, FakeServer, certificate, check, folder, pve_answers, wait_until
 
-from rackdash import config as cfg, guard, transport
+from rackdash import config as cfg, desktop, guard, transport
 from rackdash.access import AccessFile
 
 SYSTEMCTL = r'''#!@PYTHON@
@@ -359,6 +359,64 @@ def test_install_trial():
         check("removed", (d.run("--trial", script="uninstall.sh"), os.path.exists(d.path("/etc/rackdash-trial"))),
               (0, False))
         check("the installed version still answers", d.ask(port).get("generation"), 1)
+
+
+DESKTOP = """[Desktop Entry]
+Type=Application
+Name=rackdash
+Exec=chromium-browser --kiosk --app=http://127.0.0.1:8405/?kiosk=1 --noerrdialogs
+"""
+
+
+def test_install_desktop():
+    print("installer: a touchscreen that the desktop starts")
+    with _device() as d, FakeServer(pve_answers(), tls=certificate(d.root, "pve")) as pve:
+        port, name = 8405, "/home/demo/.config/autostart/rackdash.desktop"
+        d.install_version_1(port, pve.url, kiosk=False)
+        os.makedirs(os.path.dirname(d.path(name)))
+        open(d.path(name), "w").write(DESKTOP)
+        os.chmod(d.path(name), 0o644)
+        other = d.path("/home/demo/.config/autostart/other.desktop")
+        open(other, "w").write("[Desktop Entry]\nExec=chromium http://192.0.2.1:8405/\n")
+        check("updated", d.run(), 0)
+        start = d.read(name)
+        check("the launcher is in front of the browser",
+              "Exec=/opt/rackdash/current/bin/rackdash-kiosk --key /home/demo/.config/rackdash-kiosk/screen.key"
+              f" --port {port} -- /usr/bin/env chromium-browser --kiosk" in start)
+        check("a restart is asked for", "sudo reboot" in d.output)
+        check("the mode was kept", stat.S_IMODE(os.stat(d.path(name)).st_mode), 0o644)
+        check("another browser is left alone", "rackdash-kiosk" in open(other).read(), False)
+        path = d.path("/home/demo/.config/rackdash-kiosk/screen.key")
+        key = open(path).read().strip()
+        check("the key is private", stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        check("and is the one the program knows", guard.verify_key(
+            key, AccessFile(d.path("/etc/rackdash/access.json")).extra_hashes()[0]))
+        check("a second update", d.run(), 0)
+        check("changes neither start nor key", (d.read(name), open(path).read().strip()), (start, key))
+        check("and asks for no restart", "sudo reboot" in d.output, False)
+        check("back to version 1", d.run("--version-1"), 0)
+        check("its start is as it was", d.read(name), DESKTOP)
+        check("and forward again", d.run("--rollback"), 0)
+        check("with the launcher", d.read(name), start)
+        check("removed", d.run(script="uninstall.sh"), 0)
+        check("the start is as it was", d.read(name), DESKTOP)
+
+
+def test_install_desktop_lines():
+    print("installer: other ways a desktop starts the browser")
+    key = "/home/demo/screen.key"
+    for text in ("@chromium-browser --kiosk http://localhost:8080/?kiosk=1\n",
+                 "sleep 5\n/usr/bin/chromium --kiosk \\\n  --app=http://127.0.0.1:8080/?kiosk=1 &\n",
+                 'Exec=sh -c "sleep 9; chromium --app=http://127.0.0.1:8080/?kiosk=1"\n',
+                 "[autostart]\nscreen = chromium --kiosk --app=http://127.0.0.1:8080/?kiosk=1\n"):
+        linked = desktop.link(text, key, 8080)
+        check("one launcher", linked.count("rackdash-kiosk --key"), 1)
+        check("not a second one", desktop.link(linked, key, 8080), linked)
+        check("a new port", "--port 8090 --" in desktop.link(linked, key, 8090))
+        check("and back", desktop.unlink(linked), text)
+    for text in ("# chromium --app=http://127.0.0.1:8080/\n", "chromium http://127.0.0.1:80801/\n",
+                 "chromium http://127.0.0.1:3000/\n", "chromium\nxdg-open http://127.0.0.1:8080/\n"):
+        check("left alone: " + text.strip()[:40].replace("\n", " "), desktop.link(text, key, 8080), text)
 
 
 def test_install_scripts():

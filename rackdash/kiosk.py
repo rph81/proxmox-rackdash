@@ -22,6 +22,8 @@ import urllib.request
 
 from . import files
 
+ADDRESS = re.compile(r"(--app=)?http://(127\.0\.0\.1|localhost):\d+(/|$)")
+
 PAGE = """<!doctype html>
 <meta charset="utf-8">
 <title>rackdash</title>
@@ -82,7 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     wait_for(args.port, args.wait)
     page = write_page(folder, args.port, read_key(args.key))
-    os.execv(args.browser[0], [*args.browser, f"--app=file://{page}"])
+    # A start by the desktop still names the address that this file replaces.
+    browser = [word for word in args.browser if not ADDRESS.match(word)]
+    os.execv(browser[0], [*browser, f"--app=file://{page}"])
     return 0                              # not reached
 
 

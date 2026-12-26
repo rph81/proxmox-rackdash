@@ -36,6 +36,7 @@ A new back end and a new interface. What the pages show can now be relied on.
   and the version before returns by itself if it does not work. `--rollback` returns
   with one command, `--version-1` returns to version 1, however many updates
   follow. `--trial` runs a version next to the installed one.
+- A touchscreen whose browser is started by the desktop gets its own key as well.
 - systemd restarts the program when it hangs, not only when it ends.
 - `/healthz`, and the commands `rackdash key`, `rackdash pin` and `rackdash --check`.
 - A new interface with soft raised surfaces: black, white or

@@ -16,12 +16,13 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import signal
 import sys
 import threading
 import time
 
-from . import (__version__, certificate, config as config_module, fanctl, files, guard,
+from . import (__version__, certificate, config as config_module, desktop, fanctl, files, guard,
                transport, watchdog)
 from .access import AccessFile, path_for
 from .collector import Collector
@@ -126,6 +127,27 @@ def _key(args) -> int:
     print(f"    {key}\n")
     print("Enter it on a phone or computer before changing something there.\n"
           "The touchscreen on this device has its own.")
+    return OK
+
+
+def _desktop(args) -> int:
+    """For the installer: a browser started by the desktop gets the key, too."""
+    for entry in args.people:
+        user, _, home = entry.partition(":")
+        if not home.startswith("/") or re.search(r"\s", home):
+            continue
+        try:
+            found = desktop.update(home, user, None if args.remove else args.port, args.root)
+            if found and not args.remove:
+                desktop.ensure_key(AccessFile(path_for(args.config)),
+                                   os.path.join(args.root + home, desktop.KEY), user)
+        except (KeyError, OSError) as exc:
+            print(f"The start of the touchscreen could not be changed: {exc}", file=sys.stderr)
+            return BROKEN
+        if found:
+            for path, changed in found:
+                print("changed" if changed else "ready", path)
+            return OK
     return OK
 
 
@@ -415,6 +437,13 @@ def _parser() -> argparse.ArgumentParser:
     ask.add_argument("what", choices=["port", "tls-port", "bind", "has-token", "needs-pin",
                                      "needs-fan-pin", "has-key"])
     ask.set_defaults(run=_ask)
+
+    screen = commands.add_parser("desktop")
+    screen.add_argument("--remove", action="store_true")
+    screen.add_argument("--screen-port", dest="port", type=int, default=8080)
+    screen.add_argument("--root", default="")
+    screen.add_argument("people", nargs="*", metavar="USER:HOME")
+    screen.set_defaults(run=_desktop)
 
     health = commands.add_parser("health")
     health.add_argument("--wait", type=float, default=0.0)

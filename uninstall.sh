@@ -9,6 +9,8 @@
 set -euo pipefail
 
 DESTDIR="${DESTDIR:-}"                   # for the tests
+PYTHON=/usr/bin/python3
+[[ -z "$DESTDIR" ]] || PYTHON="${RACKDASH_PYTHON:-$PYTHON}"
 RUN_USER=rackdash
 SERVICES="rackdash-kiosk rackdash"
 NAME=rackdash
@@ -50,6 +52,16 @@ for service in $SERVICES; do
   rm -f "$DESTDIR/etc/systemd/system/${service:?}.service"
 done
 systemctl daemon-reload
+
+# A start by the desktop loses the launcher, which is removed with the program.
+if [[ "$NAME" == rackdash ]]; then
+  for who in pi "${SUDO_USER:-}" 1000; do
+    [[ -n "$who" && "$who" != root ]] || continue
+    entry="$(getent passwd "$who" | cut -d: -f1,6)" || continue
+    "$PYTHON" -I "$(dirname "${BASH_SOURCE[0]}")/bin/rackdash" desktop --remove \
+      --root "$DESTDIR" "$entry" || true
+  done
+fi
 
 info "removing /opt/$NAME"
 rm -rf "$DESTDIR/opt/${NAME:?}" "$DESTDIR/usr/local/bin/${NAME:?}"

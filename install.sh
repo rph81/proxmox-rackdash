@@ -169,6 +169,37 @@ start_kiosk() {                          # start_kiosk <version>
   fi
 }
 
+# Without the screen service the desktop may start the browser. It then needs the
+# launcher in front, and version 1, which has none, needs it taken out again.
+start_desktop() {                        # start_desktop <version>
+  local who entry people=() action=() found
+  for who in "$KIOSK_USER" pi "${SUDO_USER:-}" 1000; do
+    [[ -n "$who" && "$who" != root ]] || continue
+    entry="$(getent passwd "$who" | cut -d: -f1,6)" || continue
+    [[ -z "$entry" ]] || people+=("$entry")
+  done
+  [[ ${#people[@]} -gt 0 ]] || return 0
+  if [[ "$1" == v1 ]]; then
+    action=(--remove)
+  else
+    action=(--screen-port "$(as_service "$PYTHON" -I "$(path_of "$1")/bin/rackdash" \
+      --config "$DESTDIR$CONFIG" ask port)")
+  fi
+  found="$("$PYTHON" -I "$SOURCE_DIR/bin/rackdash" --config "$DESTDIR$CONFIG" desktop \
+    "${action[@]}" --root "$DESTDIR" "${people[@]}")" \
+    || { warn "the start of the touchscreen was not changed"; return 0; }
+  if [[ "$found" == *"changed "* ]]; then
+    info "the desktop starts the touchscreen; its start was adapted:"
+    printf '%s\n' "$found" | sed 's/^[a-z]* /  /'
+    info "restart this device once, so that the touchscreen uses it: sudo reboot"
+  elif [[ "$found" == *"ready "* ]]; then
+    info "the desktop starts the touchscreen, with its own key"
+  elif [[ "$1" != v1 && -z "$DESTDIR" ]] && pgrep -f 'http://(127\.0\.0\.1|localhost):[0-9]+/\?kiosk=1' >/dev/null; then
+    warn "a browser shows the dashboard, but the file that starts it was not found."
+    warn "It has no key and cannot change anything. See 'Keep the desktop' in the README."
+  fi
+}
+
 show_log() { journalctl -u "$SERVICE" -n 25 --no-pager >&2 || true; }
 
 # -------------------------------------------------------------------- rollback
@@ -191,7 +222,10 @@ if [[ $ROLLBACK -eq 1 ]]; then
     show_log
     die "version ${TO#v} does not run properly. Run --rollback again to return to version ${FROM#v}."
   fi
-  [[ $TRIAL -eq 1 ]] || start_kiosk "$TO"
+  if [[ $TRIAL -eq 0 ]]; then
+    start_kiosk "$TO"
+    [[ -f "$UNITS/$KIOSK.service" && "$TO" != v1 ]] || start_desktop "$TO"
+  fi
   info "version ${TO#v} is running. --rollback again returns to version ${FROM#v}."
   exit 0
 fi
@@ -439,6 +473,8 @@ if [[ $WITH_KIOSK -eq 1 ]]; then
   program key --kiosk "$DESTDIR$KIOSK_HOME/.config/rackdash-kiosk/screen.key" \
     --user "$KIOSK_USER" >/dev/null || die "the key of the screen could not be made"
   start_kiosk "$NAME"
+elif [[ $TRIAL -eq 0 ]]; then
+  start_desktop "$NAME"
 fi
 
 # ------------------------------------------------------------------------ done

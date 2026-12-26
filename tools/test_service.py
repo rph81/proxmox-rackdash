@@ -411,7 +411,8 @@ def test_service_kiosk_start():
         open(browser, "w").write(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{tmp}/arguments"\n')
         os.chmod(browser, 0o755)
         result = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bin", "rackdash-kiosk"),
-                                 "--key", keyfile, "--port", str(site.port), "--", browser, "--kiosk"],
+                                 "--key", keyfile, "--port", str(site.port), "--", "/usr/bin/env", browser,
+                                 "--kiosk", f"--app=http://127.0.0.1:{site.port}/?kiosk=1"],
                                 env={**os.environ, "XDG_RUNTIME_DIR": runtime}, capture_output=True, text=True)
         arguments = open(os.path.join(tmp, "arguments")).read().split("\n")[:-1]
         page = os.path.join(runtime, "rackdash-kiosk.html")

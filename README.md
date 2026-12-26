@@ -98,7 +98,24 @@ ever exits. SSH and the other text consoles (Ctrl+Alt+F2) are unaffected. To
 go back to a desktop: `sudo systemctl disable --now rackdash-kiosk` and
 `sudo raspi-config nonint do_boot_behaviour B4`.
 
-Without `--kiosk`, open `http://127.0.0.1:8080/` in any browser on the Pi.
+**Keep the desktop.** Leave `--kiosk` out and let the desktop session start the
+browser:
+
+```bash
+mkdir -p ~/.config/autostart && cat > ~/.config/autostart/rackdash.desktop <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=rackdash
+Exec=chromium-browser --kiosk --app=http://127.0.0.1:8080/?kiosk=1 --noerrdialogs --disable-infobars --disable-session-crashed-bubble --check-for-update-interval=31536000
+DESKTOP
+```
+
+Then run the installer once more. It finds this start, puts the launcher in front
+of the browser, so that the touchscreen has its own key, and asks for a restart of
+the Pi. It also looks into the autostart files of labwc, Wayfire, LXDE and Openbox.
+Returning to version 1 and uninstalling take the launcher out again.
+
+Without either, open `http://127.0.0.1:8080/` in any browser on the Pi.
 
 ### 3. Check it
 
@@ -599,6 +616,7 @@ rackdash/
   httpd.py       what is answered: JSON API, static files
   watchdog.py    reports to systemd
   kiosk.py       launcher of the touchscreen
+  desktop.py     the same for a browser that the desktop starts
 web/             no framework, no build step
   neu.js, neu.css  dials, columns, charts and colours, the same as in corsair-fanctl
   core.js        settings, changes and texts; pages.js, settings.js, care.js
