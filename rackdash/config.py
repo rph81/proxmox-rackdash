@@ -5,9 +5,10 @@ that arrives from the browser goes through `normalize()`, which fills in
 defaults and clamps values, so the rest of the program can trust the config
 without re-validating it.
 
-Two fields are deliberately *not* settable through the HTTP API, because they
-are credentials or hosts the daemon connects to as a service:
-`proxmox.token_secret` and `proxmox.host`.  See `Collector.update_config`.
+Some fields are deliberately *not* settable through the HTTP API: where the
+program listens, which Proxmox server it talks to, and the key it uses there.
+`apply_change()` is the only way in from the network and enforces that.  How
+the file is read, copied and kept safe is in `settings.py`.
 """
 
 from __future__ import annotations
@@ -55,14 +56,19 @@ PATTERNS = ("none", "dots", "grid", "blueprint", "plate", "hatch", "crosshair",
 
 def default_config() -> dict:
     return {
-        "version": 1,
-        "http": {"bind": "127.0.0.1", "port": 8080},
+        "version": 2,
+        # `allowed_names` are further host names this page may be opened under,
+        # besides the IP address and the host name of this machine.
+        "http": {"bind": "127.0.0.1", "port": 8080, "allowed_names": []},
         "proxmox": {
-            "host": "",                    # https://192.168.1.10:8006
+            "host": "",                    # https://192.0.2.10:8006
             "node": "",                    # blank = first node the API reports
             "token_id": "",                # root@pam!rackdash
             "token_secret": "",            # the UUID, file-only
-            "verify_tls": False,           # PVE ships a self-signed cert
+            # False: accept exactly the certificate whose fingerprint was stored
+            # with `rackdash pin`, which suits the one Proxmox signs itself.
+            # True: accept any certificate from a public authority instead.
+            "verify_tls": False,
             "timeout": 8.0,
             "interval": 2.0,               # seconds between polls
             "link_mbit": 1000,             # NIC speed, for the network dial scale
@@ -72,8 +78,8 @@ def default_config() -> dict:
         },
         "fanctl": {
             "enabled": True,
-            "url": "",                     # http://192.168.1.10:8899
-            "token": "",                   # only if http.auth_token is set there
+            "url": "",                     # http://192.0.2.10:8899
+            "token": "",                   # the key of the fan program
             "timeout": 5.0,
             "interval": 2.0,
             # fanctl-selected = exactly the sensors assigned to a fan curve, so
@@ -85,7 +91,7 @@ def default_config() -> dict:
         # page and its nav button only appear once a URL is set. HA refuses
         # to be framed until its "use X-Frame-Options" setting is turned off.
         "homeassistant": {
-            "url": "",                     # http://192.168.1.89/home/overview
+            "url": "",                     # http://192.0.2.20/home/overview
         },
         "ui": {
             "theme": "midnight",           # see THEMES
@@ -111,6 +117,8 @@ def default_config() -> dict:
             "saver_style": "status",       # status (drifting clock + health) | black
             "sleep_from": "",              # HH:MM; screen black between these times
             "sleep_to": "",
+            # A new fault may light the screen while it is resting or asleep.
+            "wake_on_fault": True,
             "clock_24h": True,
             "show_vm_cpu": True,
             "show_pi": True,             # the Pi's own temp/cpu/gpu in the header
@@ -259,6 +267,10 @@ def normalize(raw: Any) -> dict:
     bind = http_raw.get("bind")
     cfg["http"]["bind"] = bind if isinstance(bind, str) and bind.strip() else cfg["http"]["bind"]
     cfg["http"]["port"] = _int(http_raw.get("port"), 1, 65535, cfg["http"]["port"])
+    names = http_raw.get("allowed_names")
+    if isinstance(names, list):
+        cfg["http"]["allowed_names"] = [n.strip().lower()[:253] for n in names
+                                        if isinstance(n, str) and n.strip()][:16]
 
     pve_raw = raw.get("proxmox") if isinstance(raw.get("proxmox"), dict) else {}
     pve = cfg["proxmox"]
@@ -319,6 +331,8 @@ def normalize(raw: Any) -> dict:
     ui["saver_style"] = _one_of(ui_raw.get("saver_style"), ("status", "black"), ui["saver_style"])
     ui["sleep_from"] = _clock_time(ui_raw.get("sleep_from"))
     ui["sleep_to"] = _clock_time(ui_raw.get("sleep_to"))
+    wake = ui_raw.get("wake_on_fault")
+    ui["wake_on_fault"] = wake if isinstance(wake, bool) else ui["wake_on_fault"]
     ui["clock_24h"] = bool(ui_raw.get("clock_24h", ui["clock_24h"]))
     ui["show_pi"] = bool(ui_raw.get("show_pi", ui["show_pi"]))
     ui["header_scale"] = _int(ui_raw.get("header_scale"), 100, 200, ui["header_scale"])
@@ -387,13 +401,43 @@ def merge(current: dict, patch: Any) -> dict:
     return normalize(_deep_merge(current, patch))
 
 
+def apply_change(current: dict, patch: Any) -> dict:
+    """The settings after a change that arrived over the network.
+
+    Where the program listens, which Proxmox server receives its key and how
+    that server is recognised are decided on the machine itself; anything a
+    request says about them is ignored.  The key of the fan program can be entered but never read.  It
+    belongs to one address: a new address without a new key clears it, because
+    the stored key would otherwise be sent to whatever answers there.
+    """
+    if not isinstance(patch, dict):
+        raise ValueError("a change of the settings must be an object")
+    for section, value in current.items():
+        if isinstance(value, dict) and not isinstance(patch.get(section, {}), dict):
+            raise ValueError(f"the section {section} must be an object")
+    changed = merge(current, patch)
+    changed["http"] = json.loads(json.dumps(current["http"]))
+    for field in ("host", "token_id", "token_secret", "verify_tls"):
+        changed["proxmox"][field] = current["proxmox"][field]
+
+    entered = _text(patch.get("fanctl", {}).get("token"), "", 256)
+    if entered == SET:                     # the placeholder from `public()`
+        entered = ""
+    same_address = changed["fanctl"]["url"] == current["fanctl"]["url"]
+    changed["fanctl"]["token"] = entered or (current["fanctl"]["token"] if same_address else "")
+    return changed
+
+
+SET = "set"
+
+
 def public(cfg: dict) -> dict:
     """The config with secrets removed, safe to hand to the browser."""
     redacted = json.loads(json.dumps(cfg))
     secret = redacted.get("proxmox", {})
-    secret["token_secret"] = "set" if cfg["proxmox"]["token_secret"] else ""
+    secret["token_secret"] = SET if cfg["proxmox"]["token_secret"] else ""
     fan = redacted.get("fanctl", {})
-    fan["token"] = "set" if cfg["fanctl"]["token"] else ""
+    fan["token"] = SET if cfg["fanctl"]["token"] else ""
     return redacted
 
 
@@ -401,29 +445,53 @@ def public(cfg: dict) -> dict:
 # persistence
 # --------------------------------------------------------------------------
 
+class Damaged(RuntimeError):
+    """The file exists and can be read, but it is not a settings file."""
+
+
 def load(path: str) -> dict:
-    """Load and normalise the config, falling back to defaults when missing."""
+    """Read and normalise a settings file.
+
+    Raises `FileNotFoundError`, another `OSError` when the file is out of
+    reach, or `Damaged`.  Nothing is replaced by a default silently: a section
+    of the wrong type would otherwise lose the server address on the next save.
+    """
+    with open(path, "rb") as handle:
+        raw = handle.read()
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return normalize(json.load(handle))
-    except FileNotFoundError:
-        return default_config()
-    except (json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(f"cannot read config {path}: {exc}") from exc
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise Damaged(f"{os.path.basename(path)} is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise Damaged(f"{os.path.basename(path)} does not contain settings")
+    for section, value in default_config().items():
+        if isinstance(value, dict) and not isinstance(parsed.get(section, {}), dict):
+            raise Damaged(f"the section {section!r} of {os.path.basename(path)} is malformed")
+    return normalize(parsed)
 
 
 def save(path: str, cfg: dict) -> None:
-    """Write the config atomically so a crash can never truncate it."""
-    directory = os.path.dirname(os.path.abspath(path)) or "."
+    """Write the settings so that a crash or a full disk leaves the old file."""
+    write_private(path, json.dumps(cfg, indent=2) + "\n")
+
+
+def write_private(path: str, text: str) -> None:
+    """Replace `path` in one step with a file only its owner can read.
+
+    When root does this for the service, the file goes to whoever owns the
+    folder; the service could not read it otherwise.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".json")
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".new-")      # mode 0600
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(cfg, handle, indent=2, sort_keys=False)
-            handle.write("\n")
+            handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp, 0o600)   # holds the API token
+        if os.geteuid() == 0:
+            owner = os.stat(directory)
+            os.chown(tmp, owner.st_uid, owner.st_gid)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -431,3 +499,13 @@ def save(path: str, cfg: dict) -> None:
         except OSError:
             pass
         raise
+    # The new name is only certain to survive a power cut once the folder
+    # itself has been written.
+    try:
+        folder = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except OSError:
+        pass
