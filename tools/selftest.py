@@ -1,48 +1,41 @@
 #!/usr/bin/env python3
-"""Self-tests for the parts that decide what the screen shows.
+"""The self-tests. Standard library only, no hardware and no network.
 
-Run with:  python3 tools/selftest.py
+    python3 tools/selftest.py              everything, in parallel
+    python3 tools/selftest.py settings     only tests whose name contains this
+    python3 tools/selftest.py --list
+
+Each test runs in a process of its own, so that they can run at the same time
+and none can disturb another.  This file also holds the tests that already
+existed in version 1; the newer ones are in the `test_*.py` files next to it.
 """
 
 from __future__ import annotations
 
-import http.server
+import concurrent.futures
+import contextlib
+import importlib
+import io
 import json
+import multiprocessing
 import os
 import sys
 import tempfile
-import threading
-import urllib.error
-import urllib.request
+import time
+import traceback
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from testkit import FAILURES, check, close  # noqa: E402  (also finds the package)
 
 from rackdash import config as cfg  # noqa: E402
 from rackdash import fanctl as fanctl_module  # noqa: E402
 from rackdash import proxmox  # noqa: E402
-from rackdash.collector import _due  # noqa: E402
 from rackdash.history import Series  # noqa: E402
 from rackdash import host as host_module  # noqa: E402
-from rackdash.httpd import make_server  # noqa: E402
 
-FAILURES: list = []
+MODULES = ("selftest", "test_settings", "test_sources", "test_clients", "test_guard")
 GIB = 1024 ** 3
-
-
-def check(name, actual, expected):
-    if actual == expected:
-        print(f"  ok   {name}")
-    else:
-        FAILURES.append(f"{name}: expected {expected!r}, got {actual!r}")
-        print(f"  FAIL {name}: expected {expected!r}, got {actual!r}")
-
-
-def close(name, actual, expected, tol=1e-6):
-    if actual is not None and abs(actual - expected) <= tol:
-        print(f"  ok   {name}")
-    else:
-        FAILURES.append(f"{name}: expected ~{expected}, got {actual}")
-        print(f"  FAIL {name}: expected ~{expected}, got {actual}")
 
 
 # --------------------------------------------------------------------------
@@ -56,13 +49,13 @@ def test_config_normalisation():
 
     hostile = cfg.normalize({
         "http": {"port": 99999},
-        "proxmox": {"host": "192.168.1.10:8006", "interval": 0.01, "link_mbit": -5},
+        "proxmox": {"host": "192.0.2.10:8006", "interval": 0.01, "link_mbit": -5},
         "fanctl": {"source": "banana", "sensors": "cpro:temp1"},
         "ui": {"theme": "nope", "accent": "red", "temp_min": 80, "temp_max": 20,
                "dim_level": 999, "usage_stops": [[200, "#ff0000"], ["x", "#00ff00"]]},
     })
     check("port clamped", hostile["http"]["port"], 65535)
-    check("bare host gets a scheme", hostile["proxmox"]["host"], "https://192.168.1.10:8006")
+    check("bare host gets a scheme", hostile["proxmox"]["host"], "https://192.0.2.10:8006")
     check("interval floored", hostile["proxmox"]["interval"], 1.0)
     check("link speed floored", hostile["proxmox"]["link_mbit"], 1)
     check("unknown source falls back", hostile["fanctl"]["source"], "fanctl-selected")
@@ -81,7 +74,8 @@ def test_config_normalisation():
             FAILURES.append(f"theme {theme} was not accepted")
     print(f"  ok   all {len(cfg.THEMES)} themes accepted")
 
-    check("garbage input yields defaults", cfg.normalize("nonsense")["version"], 1)
+    check("garbage input yields defaults", cfg.normalize("nonsense")["version"],
+          2)                              # was 1; version 2 of the program raised the file format
 
     # Backdrops are independent of the theme, so a theme change must not
     # silently reset the pattern someone chose.
@@ -132,10 +126,10 @@ def test_config_normalisation():
     # The Home Assistant URL becomes an iframe src and a CSP source.
     ha = lambda url: cfg.normalize({"homeassistant": {"url": url}})["homeassistant"]["url"]
     check("home assistant off by default", base["homeassistant"]["url"], "")
-    check("dashboard path kept", ha("http://192.168.1.89/home/overview"),
-          "http://192.168.1.89/home/overview")
-    check("bare host gets http", ha("192.168.1.89:8123/lovelace/0"),
-          "http://192.168.1.89:8123/lovelace/0")
+    check("dashboard path kept", ha("http://192.0.2.20/home/overview"),
+          "http://192.0.2.20/home/overview")
+    check("bare host gets http", ha("192.0.2.20:8123/lovelace/0"),
+          "http://192.0.2.20:8123/lovelace/0")
     check("javascript url refused", ha("javascript:alert(1)"), "")
     check("quote in url refused", ha("http://ha.lan/'onload"), "")
     check("space in url refused", ha("http://ha.lan/a b"), "")
@@ -362,12 +356,8 @@ def test_fanctl_selection():
 
 def test_due_and_history():
     print("scheduling and history")
-    # time.monotonic() starts near zero on some platforms, so a "never run" job
-    # must be due immediately rather than waiting out the interval.
-    check("never-run job is due now", _due(None, 60.0, 0.03), True)
-    check("recent job is not due", _due(100.0, 60.0, 130.0), False)
-    check("elapsed job is due", _due(100.0, 60.0, 161.0), True)
-
+    # The scheduling checks of version 1 moved to test_sources.py: each source
+    # has its own thread now, and its first attempt is immediate.
     series = Series(seconds=10, interval=2.0)
     for i in range(3):
         series.append({"cpu": i * 10.0}, when=1000 + i)
@@ -384,185 +374,6 @@ def test_due_and_history():
     for i in range(200):
         small.append({"x": i})
     check("ring buffer stays bounded", len(small) <= 60, True)
-
-
-class _StubCollector:
-    def __init__(self):
-        self.config = cfg.default_config()
-        self.calls: list = []
-
-    def snapshot(self):
-        return {"config": cfg.public(self.config)}
-
-    def live(self):
-        return {"system": {}, "temps": {}}
-
-    def rrd(self, timeframe="hour"):
-        self.calls.append(("rrd", timeframe))
-        return {"time": [], "timeframe": timeframe}
-
-    def fan_history(self, seconds, points=400):
-        self.calls.append(("fan_history", seconds, points))
-        return {"time": [], "range": seconds}
-
-    def update_config(self, patch):
-        self.calls.append(patch)
-        self.config = cfg.merge(self.config, patch)
-        return cfg.public(self.config)
-
-    def refresh(self):
-        self.calls.append("refresh")
-
-    def set_fan(self, index, changes):
-        self.calls.append(("set_fan", index, changes))
-        return {"ok": True}
-
-    def guest(self, kind, vmid, timeframe="hour"):
-        self.calls.append((kind, vmid, timeframe))
-        return {"id": vmid, "type": kind, "timeframe": timeframe}
-
-
-def test_fan_control():
-    print("fan mode and fixed duty")
-    clean = fanctl_module.clean_fan_patch
-    check("mode and duty kept", clean({"mode": "fixed", "fixed_duty": 42.4}),
-          {"mode": "fixed", "fixed_duty": 42})
-    check("nothing else forwarded", clean({"curve": [[0, 0]], "sensors": ["x"], "mode": "curve"}),
-          {"mode": "curve"})
-    for bad in ({"mode": "off"}, {"fixed_duty": "50"}, {"fixed_duty": True}):
-        try:
-            clean(bad)
-            check(f"refused {bad}", False, True)
-        except ValueError:
-            check(f"refused {bad}", True, True)
-    fan = {"min_duty": 20, "max_duty": 90}
-    check("duty raised to the fan's minimum",
-          fanctl_module.bound_fixed_duty({"fixed_duty": 0}, fan)["fixed_duty"], 20)
-    check("duty capped at the fan's maximum",
-          fanctl_module.bound_fixed_duty({"fixed_duty": 100}, fan)["fixed_duty"], 90)
-    check("mode-only change untouched", fanctl_module.bound_fixed_duty({"mode": "curve"}, fan),
-          {"mode": "curve"})
-
-    # The real fan app refuses a POST body that is not application/json.
-    seen = {}
-
-    class Fake(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            seen["path"] = self.path
-            seen["type"] = self.headers.get("Content-Type")
-            seen["token"] = self.headers.get("X-Auth-Token")
-            seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            payload = b'{"ok": true}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        client = fanctl_module.Fanctl(f"http://127.0.0.1:{server.server_address[1]}", token="t0k")
-        client.set_fan(3, {"mode": "fixed", "fixed_duty": 55})
-        check("posted to the fan's route", seen.get("path"), "/api/fan/3")
-        check("sent as JSON", seen.get("type"), "application/json")
-        check("token sent", seen.get("token"), "t0k")
-        check("body forwarded", seen.get("body"), {"mode": "fixed", "fixed_duty": 55})
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_http():
-    print("http api")
-    stub = _StubCollector()
-    server = make_server(stub, "127.0.0.1", 0)
-    host, port = server.server_address[:2]
-    base = f"http://{host}:{port}"
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-
-    def request(method, path, body=None, headers=None):
-        req = urllib.request.Request(base + path, data=body, method=method,
-                                     headers=headers or {})
-        try:
-            with urllib.request.urlopen(req, timeout=5) as response:
-                return response.status, response.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8")
-
-    try:
-        status, body = request("GET", "/api/state")
-        check("state served", status, 200)
-        check("token never reaches the browser", "token_secret\": \"\"" in body, True)
-
-        # The dashboard holds a Proxmox token, so another site must not drive it.
-        check("text/plain PUT refused",
-              request("PUT", "/api/config", b'{"ui":{"theme":"bambu"}}',
-                      {"Content-Type": "text/plain"})[0], 403)
-        check("foreign origin refused",
-              request("PUT", "/api/config", b'{"ui":{"theme":"bambu"}}',
-                      {"Content-Type": "application/json",
-                       "Origin": "http://evil.example"})[0], 403)
-        check("nothing was applied", stub.calls, [])
-
-        check("same-origin JSON PUT allowed",
-              request("PUT", "/api/config", b'{"ui":{"theme":"bambu"}}',
-                      {"Content-Type": "application/json",
-                       "Origin": f"http://{host}:{port}"})[0], 200)
-        check("theme applied", stub.config["ui"]["theme"], "bambu")
-
-        check("guest route reaches the collector",
-              request("GET", "/api/guest/lxc/200")[0], 200)
-        check("guest args parsed", stub.calls[-1], ("lxc", 200, "hour"))
-        check("timeframe honoured",
-              (request("GET", "/api/guest/qemu/100?timeframe=week"),
-               stub.calls[-1])[1], ("qemu", 100, "week"))
-        # The vmid and type land in an upstream URL, so both are validated.
-        check("bad guest type refused", request("GET", "/api/guest/root/1")[0], 400)
-        check("non-numeric vmid refused", request("GET", "/api/guest/qemu/abc")[0], 400)
-        check("path traversal refused", request("GET", "/api/guest/qemu/..%2f..%2fetc")[0], 400)
-
-        # Detail views ask for longer node history; the timeframe reaches the
-        # Proxmox API, so anything outside the known set is refused here.
-        check("day history served", request("GET", "/api/rrd?timeframe=day")[0], 200)
-        check("timeframe passed through", stub.calls[-1], ("rrd", "day"))
-        check("unknown timeframe refused", request("GET", "/api/rrd?timeframe=decade")[0], 400)
-        check("fan history served",
-              request("GET", "/api/fan-history?range=36000&points=450")[0], 200)
-        check("fan history args parsed", stub.calls[-1], ("fan_history", 36000, 450))
-        check("non-numeric range refused",
-              request("GET", "/api/fan-history?range=forever")[0], 400)
-
-        # Changing a fan is state-changing, so it gets the same guard as config.
-        check("fan change from another site refused",
-              request("POST", "/api/fan/1", b'{"mode":"fixed"}',
-                      {"Content-Type": "application/json", "Origin": "http://evil.example"})[0], 403)
-        check("fan change allowed",
-              request("POST", "/api/fan/2", b'{"mode":"fixed","fixed_duty":40}',
-                      {"Content-Type": "application/json"})[0], 200)
-        check("fan change reaches the collector", stub.calls[-1],
-              ("set_fan", 2, {"mode": "fixed", "fixed_duty": 40}))
-        check("non-numeric fan refused",
-              request("POST", "/api/fan/x", b'{}', {"Content-Type": "application/json"})[0], 400)
-
-        check("unknown route is 404", request("GET", "/api/nope")[0], 404)
-        check("static traversal blocked", request("GET", "/../rackdash/config.py")[0], 404)
-
-        # Framing is allowed for the configured Home Assistant origin only.
-        def csp():
-            with urllib.request.urlopen(base + "/", timeout=5) as response:
-                return response.headers.get("Content-Security-Policy", "")
-        check("no foreign frames by default", "frame-src 'self';" in csp(), True)
-        stub.config = cfg.normalize(dict(stub.config,
-                                         homeassistant={"url": "http://192.168.1.89/home/overview"}))
-        check("home assistant origin framed",
-              "frame-src 'self' http://192.168.1.89;" in csp(), True)
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_host_stats():
@@ -705,18 +516,61 @@ def test_host_stats():
     print("  ok   read() returns the full shape")
 
 
+# --------------------------------------------------------------------------
+# running them
+# --------------------------------------------------------------------------
+
+def _collect() -> list:
+    found = []
+    for name in MODULES:
+        module = importlib.import_module(name)
+        found += [(name, test) for test in vars(module)
+                  if test.startswith("test_") and callable(getattr(module, test))]
+    return found
+
+
+def _run(name: str, test: str) -> tuple:
+    """One test in this process: (title, output, failures, seconds)."""
+    started, output = time.monotonic(), io.StringIO()
+    del FAILURES[:]
+    module = importlib.import_module(name)
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        try:
+            getattr(module, test)()
+        except Exception as exc:
+            traceback.print_exc()
+            FAILURES.append(f"{test} ended with {type(exc).__name__}: {exc}")
+    return test, output.getvalue(), list(FAILURES), time.monotonic() - started
+
+
 def main() -> int:
-    for test in (test_config_normalisation, test_secrets_never_leave,
-                 test_proxmox_shaping, test_fanctl_selection,
-                 test_due_and_history, test_host_stats, test_fan_control, test_http):
-        test()
-        print()
-    if FAILURES:
-        print(f"{len(FAILURES)} failure(s):")
-        for failure in FAILURES:
+    tests = _collect()
+    if "--list" in sys.argv:
+        print("\n".join(f"{name}: {test}" for name, test in tests))
+        return 0
+    words = sys.argv[1:]
+    if words:
+        tests = [t for t in tests if any(w in t[1] for w in words)]
+    if not tests:
+        print("no test has that name")
+        return 1
+    started, failures, checks = time.monotonic(), [], 0
+    workers = min(8, max(4, os.cpu_count() or 1))        # most of them only wait
+    with concurrent.futures.ProcessPoolExecutor(
+            workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        for job in [pool.submit(_run, *test) for test in tests]:
+            test, output, found, seconds = job.result()
+            print(output.rstrip() or test)
+            print(f"  ({test}, {seconds:.1f} s)\n")
+            checks += output.count("  ok   ")
+            failures += found
+    if failures:
+        print(f"{len(failures)} failure(s):")
+        for failure in failures:
             print(f"  - {failure}")
         return 1
-    print("all tests passed")
+    print(f"all tests passed: {len(tests)} tests, {checks} checks, "
+          f"{time.monotonic() - started:.0f} s")
     return 0
 
 

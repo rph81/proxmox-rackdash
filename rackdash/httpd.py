@@ -1,28 +1,28 @@
-"""Minimal HTTP/JSON API and static file server.
+"""The pages and the API.
 
-Built on `http.server` so the Pi needs nothing from pip.  The server binds
-127.0.0.1 by default because its only client is the kiosk browser on the same
-machine; binding it wider is a config change the operator makes deliberately.
+Parsing, addressing, protection against other web sites, the key and the
+limits on connections are the job of `guard.py`, which is shared with
+corsair-fanctl.  This file only says what RackDash answers.
 
-State-changing requests must be same-origin JSON.  The dashboard holds a
-Proxmox API token, so a page in another tab must not be able to drive it.
+Reading is open to whoever can reach the port.  Every change needs a key: the
+RackDash key, or the touchscreen's own key, which its launcher hands to the
+page.  A request from this machine is not trusted for that reason alone,
+because a reverse proxy on it would lend that trust to all its visitors.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import posixpath
-import socket
-import sys
 import threading
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+import time
 
-from . import config as config_module
-from . import fanctl as fanctl_module
+from . import __version__, config as config_module
+from .guard import (Access, Guard, GuardedHandler, HostRules, Refused, Sessions,
+                    content_security_policy, make_server as guarded_server)
+from .settings import Conflict, SettingsError
+from .sources import SourceError
 
 LOG = logging.getLogger("rackdash.http")
 
@@ -37,250 +37,176 @@ CONTENT_TYPES = {
     ".ico": "image/x-icon",
     ".json": "application/json; charset=utf-8",
     ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".txt": "text/plain; charset=utf-8",
 }
 
-MAX_BODY = 1_000_000
+TIMEFRAMES = ("hour", "day", "week", "month")
+NO_KEY_HINT = ("Changes need a key, and none exists yet. "
+               "On the RackDash device run: sudo rackdash key --new")
 
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "rackdash"
-    sys_version = ""                      # do not advertise the Python version
-    protocol_version = "HTTP/1.1"
-    timeout = 30                          # do not let an idle client hold a thread
-
+class Handler(GuardedHandler):
     collector = None                      # injected by make_server()
     web_root = WEB_ROOT
+    health = staticmethod(lambda: None)
 
-    # -- plumbing ---------------------------------------------------------
-
-    def log_message(self, fmt, *args):    # noqa: A003 - stdlib signature
-        LOG.debug("%s %s", self.address_string(), fmt % args)
-
-    def _send(self, status: int, body: bytes, content_type: str):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", self._csp())
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-
-    def _csp(self) -> str:
-        # The only thing ever framed is the configured Home Assistant page, so
-        # frame-src names exactly its origin and nothing else.
-        frames = "'self'"
-        if self.collector is not None:
-            origin = config_module.frame_origin(self.collector.config)
-            if origin:
-                frames += " " + origin
-        return ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                f"connect-src 'self'; frame-src {frames}; base-uri 'none'; form-action 'none'")
-
-    def _json(self, payload, status: int = 200):
-        self._send(status, json.dumps(payload).encode("utf-8"),
-                   "application/json; charset=utf-8")
-
-    def _error(self, status: int, message: str):
-        self._json({"error": message}, status)
-
-    def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
-            return {}
-        if length > MAX_BODY:
-            raise ValueError("request body too large")
+    def respond(self, request) -> None:
+        path = posixpath.normpath(request.path)
         try:
-            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"invalid JSON body: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError("request body must be a JSON object")
-        return parsed
-
-    def _query(self) -> dict:
-        return parse_qs(urlparse(self.path).query)
-
-    def _cross_site_problem(self) -> str | None:
-        """Why a state-changing request looks like it came from another site.
-
-        The API is unauthenticated on the loopback interface, so without this
-        any page in another browser tab could POST here and reconfigure the
-        dashboard. A cross-site POST always carries Origin, and requiring a
-        JSON content type forces a preflight the browser refuses.
-        """
-        origin = self.headers.get("Origin")
-        if origin:
-            host = (self.headers.get("Host") or "").strip().lower()
-            if urlparse(origin).netloc.lower() != host:
-                return f"cross-site request from {origin} refused"
-        site = self.headers.get("Sec-Fetch-Site")
-        if site and site not in ("same-origin", "none"):
-            return "cross-site request refused"
-        if int(self.headers.get("Content-Length") or 0) > 0:
-            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if content_type != "application/json":
-                return "request body must be sent with Content-Type: application/json"
-        return None
-
-    # -- routing ----------------------------------------------------------
-
-    def do_GET(self):                     # noqa: N802 - stdlib signature
-        self._dispatch("GET")
-
-    def do_HEAD(self):                    # noqa: N802
-        self._dispatch("GET")
-
-    def do_POST(self):                    # noqa: N802
-        self._dispatch("POST")
-
-    def do_PUT(self):                     # noqa: N802
-        self._dispatch("PUT")
-
-    def _dispatch(self, method: str):
-        path = posixpath.normpath(urlparse(self.path).path)
-        try:
-            if method in ("POST", "PUT"):
-                problem = self._cross_site_problem()
-                if problem:
-                    self._error(HTTPStatus.FORBIDDEN, problem)
-                    return
-            if path.startswith("/api/"):
-                self._api(method, path)
-            elif method == "GET":
-                self._static(path)
+            if path in ("/healthz", "/api/healthz") and not request.changes:
+                self._healthz()
+            elif path.startswith("/api/"):
+                self._api(request, path.split("/")[2:])
+            elif request.changes:
+                raise Refused(405, "Method not allowed.")
             else:
-                self._error(HTTPStatus.METHOD_NOT_ALLOWED, f"{method} not allowed on {path}")
+                self._static(path)
         except ValueError as exc:
-            self._error(HTTPStatus.BAD_REQUEST, str(exc))
-        except BrokenPipeError:
-            pass                          # the kiosk reloaded mid-response
-        except Exception:
-            LOG.exception("error handling %s %s", method, path)
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal error")
+            raise Refused(400, str(exc)) from exc
+        except SourceError as exc:
+            # A server that is off is an expected state, not a fault here.
+            raise Refused(502, str(exc)) from exc
 
-    def _api(self, method: str, path: str):
+    def _healthz(self) -> None:
+        """Whether this program works. Whether Proxmox answers is another
+        question; that is `status` in /api/state."""
+        problem = self.health()
+        self.send_json({"ok": problem is None, "version": __version__, "reason": problem}, 200 if problem is None else 503)
+
+    def _api(self, request, route: list) -> None:
         collector = self.collector
-        route = path.strip("/").split("/")[1:]
+        if not request.changes:
+            if route == ["state"]:
+                self.send_json({**collector.snapshot(), "access": self._lock_state(request)})
+            elif route == ["live"]:
+                self.send_json(collector.live())
+            elif route == ["rrd"]:
+                timeframe = request.argument("timeframe", "hour")
+                if timeframe not in TIMEFRAMES:
+                    raise ValueError(f"unknown timeframe: {timeframe}")
+                self.send_json(collector.rrd(timeframe))
+            elif route == ["fan-history"]:
+                seconds = _whole(request.argument("range", "3600"), "range")
+                points = _whole(request.argument("points", "400"), "points")
+                self.send_json(collector.fan_history(seconds, points))
+            elif route == ["config"]:
+                self.send_json(collector.public_config())
+            elif len(route) == 3 and route[0] == "guest":
+                if route[1] not in ("qemu", "lxc"):
+                    raise ValueError(f"unknown guest type: {route[1]}")
+                self.send_json(collector.guest(route[1], _whole(route[2], "guest id"),
+                                               request.argument("timeframe", "hour")))
+            return                        # nothing sent: the guard answers "not found"
 
-        if route == ["healthz"] and method == "GET":
-            self._json({"ok": True})
+        if route == ["unlock"] and request.method == "POST":
+            headers = self.guard.access.unlock(request.body.get("key"), request.address,
+                                               request.body.get("remember") is True)
+            self.send_json({"ok": True}, headers=headers)
             return
-        if route == ["state"] and method == "GET":
-            self._json(collector.snapshot())
+        if route == ["lock"] and request.method == "POST":
+            self.send_json({"ok": True}, headers=self.guard.access.lock(request.headers))
             return
-        if route == ["live"] and method == "GET":
-            self._json(collector.live())
-            return
-        if route == ["rrd"] and method == "GET":
-            timeframe = self._query().get("timeframe", ["hour"])[0]
-            if timeframe not in ("hour", "day", "week", "month"):
-                raise ValueError(f"unknown timeframe: {timeframe}")
-            try:
-                self._json(collector.rrd(timeframe))
-            except Exception as exc:
-                self._error(HTTPStatus.BAD_GATEWAY, str(exc))
-            return
-        if route == ["fan-history"] and method == "GET":
-            query = self._query()
-            try:
-                seconds = int(float(query.get("range", ["3600"])[0]))
-                points = int(float(query.get("points", ["400"])[0]))
-            except ValueError as exc:
-                raise ValueError("range and points must be numbers") from exc
-            try:
-                self._json(collector.fan_history(seconds, points))
-            except Exception as exc:
-                # The fan app being down is an expected state, not a fault here.
-                self._error(HTTPStatus.BAD_GATEWAY, str(exc))
-            return
-        if route == ["config"]:
-            if method == "GET":
-                self._json(collector.snapshot()["config"])
-                return
-            if method == "PUT":
-                self._json(collector.update_config(self._body()))
-                return
-        if len(route) == 2 and route[0] == "fan" and method == "POST":
-            try:
-                index = int(route[1])
-            except ValueError as exc:
-                raise ValueError(f"invalid fan index: {route[1]}") from exc
-            try:
-                self._json(collector.set_fan(index, self._body()))
-            except fanctl_module.FanctlError as exc:
-                self._error(HTTPStatus.BAD_GATEWAY, str(exc))
-            return
-        if route == ["refresh"] and method == "POST":
+
+        self.require_access(request)
+        if route == ["config"] and request.method == "PUT":
+            self._change_settings(request)
+        elif len(route) == 2 and route[0] == "fan" and request.method == "POST":
+            self.send_json(collector.set_fan(_whole(route[1], "fan"), request.body))
+        elif route == ["refresh"] and request.method == "POST":
             collector.refresh()
-            self._json({"ok": True})
-            return
-        if len(route) == 3 and route[0] == "guest" and method == "GET":
-            kind, raw_id = route[1], route[2]
-            if kind not in ("qemu", "lxc"):
-                raise ValueError(f"unknown guest type: {kind}")
-            try:
-                vmid = int(raw_id)
-            except ValueError as exc:
-                raise ValueError(f"invalid guest id: {raw_id}") from exc
-            timeframe = (parse_qs(urlparse(self.path).query).get("timeframe", ["hour"])[0])
-            try:
-                self._json(collector.guest(kind, vmid, timeframe))
-            except Exception as exc:
-                # A guest that is gone or an API hiccup is an expected outcome
-                # of tapping a stale tile, not a server fault.
-                self._error(HTTPStatus.BAD_GATEWAY, str(exc))
-            return
+            self.send_json({"ok": True})
 
-        self._error(HTTPStatus.NOT_FOUND, f"no route for {method} {path}")
+    def _lock_state(self, request) -> dict:
+        """Tells the page whether to show changes as locked."""
+        access = self.guard.access
+        try:
+            locked = not access.permits(request.headers, request.address)
+        except Refused:                   # reading stays open, whatever was sent
+            locked = True
+        return {"locked": locked, "key_exists": access.has_key()}
 
-    def _static(self, path: str):
+    def _change_settings(self, request) -> None:
+        """`revision` says which settings the change was based on. "Saved" is
+        answered only after the file is on the disk."""
+        patch = dict(request.body)
+        revision = patch.pop("revision", None)
+        if revision is not None and not isinstance(revision, str):
+            raise ValueError("revision must be text")
+        try:
+            self.send_json(self.collector.update_config(patch, revision))
+        except Conflict as exc:
+            self.send_json({"error": str(exc), "config": self.collector.public_config()}, 409)
+        except SettingsError as exc:
+            raise Refused(507, str(exc)) from exc
+
+    def _static(self, path: str) -> None:
         relative = "index.html" if path == "/" else path.lstrip("/")
-        target = os.path.normpath(os.path.join(self.web_root, relative))
-        if not target.startswith(os.path.abspath(self.web_root) + os.sep):
-            self._error(HTTPStatus.FORBIDDEN, "forbidden")
-            return
-        if not os.path.isfile(target):
-            self._error(HTTPStatus.NOT_FOUND, "not found")
-            return
+        root = os.path.realpath(self.web_root)
+        target = os.path.realpath(os.path.join(root, relative))
+        if not target.startswith(root + os.sep) or not os.path.isfile(target):
+            raise Refused(404, "Not found.")
         with open(target, "rb") as handle:
             body = handle.read()
         extension = os.path.splitext(target)[1]
-        self._send(200, body, CONTENT_TYPES.get(extension, "application/octet-stream"))
+        self.send_bytes(body, CONTENT_TYPES.get(extension, "application/octet-stream"))
 
 
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(self, address, handler, ipv6: bool):
-        self._ipv6 = ipv6
-        if ipv6:
-            self.address_family = socket.AF_INET6
-        super().__init__(address, handler)
-
-    def server_bind(self):
-        # IP_FREEBIND lets the socket bind an address that is not configured
-        # yet, so a pinned address works at boot before the network is up.
-        if sys.platform.startswith("linux"):
-            level, option = ((socket.IPPROTO_IPV6, getattr(socket, "IPV6_FREEBIND", 78))
-                             if self._ipv6
-                             else (socket.IPPROTO_IP, getattr(socket, "IP_FREEBIND", 15)))
-            try:
-                self.socket.setsockopt(level, option, 1)
-            except OSError:
-                pass
-        super().server_bind()
+def _whole(text: str, name: str) -> int:
+    try:
+        return int(float(text))
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a number") from exc
 
 
-def make_server(collector, bind: str, port: int, web_root: str = WEB_ROOT):
-    handler = type("BoundHandler", (Handler,), {
+class Heartbeat:
+    """Shows that the loop that accepts connections still runs."""
+
+    LIMIT = 10.0
+
+    def __init__(self):
+        self.last = time.monotonic()
+
+    def beat(self) -> None:
+        self.last = time.monotonic()
+
+    def problem(self) -> str | None:
+        return "the web server has stopped" if time.monotonic() - self.last > self.LIMIT else None
+
+
+def make_server(collector, bind: str, port: int, web_root: str = WEB_ROOT, *,
+                state_dir: str | None = None, health=None,
+                receive_seconds: float = 15.0):
+    """`health` returns a reason when the program is not working, or None."""
+
+    # Who may show this page in a frame is left open, as in version 1. That is
+    # safe for changes: the session cookie is never sent from a frame on
+    # another site.
+    def policy() -> str:
+        # The only thing ever framed is the configured Home Assistant page, so
+        # frame-src names exactly its origin and nothing else.
+        origin = config_module.frame_origin(collector.config)
+        return content_security_policy(frame_src=["'self'"] + ([origin] if origin else []),
+                                       inline_styles=True)
+
+    sessions = Sessions(os.path.join(state_dir, "sessions.json") if state_dir else None)
+    guard = Guard(
+        product="rackdash",
+        hosts=HostRules(lambda: collector.config["http"]["allowed_names"]),
+        # Browsers share cookies between the ports of one address, and a trial
+        # may run next to the installed version.
+        access=Access(collector.access.key_hash, cookie=f"rackdash_{port}", sessions=sessions,
+                      no_key_hint=NO_KEY_HINT, extra_hashes=collector.access.extra_hashes),
+        receive_seconds=receive_seconds, content_policy=policy)
+    handler = type("RackDash", (Handler,), {
         "collector": collector,
         "web_root": os.path.abspath(web_root),
+        "health": staticmethod(health or (lambda: None)),
     })
-    return Server((bind, port), handler, ipv6=":" in bind)
+    server = guarded_server(bind, port, handler, guard)
+    server.heartbeat = Heartbeat()
+    server.service_actions = server.heartbeat.beat     # called by the accepting loop
+    return server
 
 
 def serve_forever(server) -> threading.Thread:
