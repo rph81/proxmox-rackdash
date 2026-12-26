@@ -31,6 +31,10 @@ if (kiosk) {
 }
 if (location.hash.startsWith('#k=')) history.replaceState(null, '', location.pathname + location.search);
 
+/** A window larger than the panel shows everything larger, not only with more room. */
+export const enlarged = () => (innerWidth > 1000 ? Math.min(3, Math.max(1, Math.min(innerWidth / 1280, innerHeight / 400))) : 1);
+export const enlarge = () => document.documentElement.style.setProperty('zoom', enlarged());
+
 /** The status of the answer: 200 when the screen is unlocked, 0 without an answer. */
 async function useScreenKey() {
   if (!screenKey) return 401;

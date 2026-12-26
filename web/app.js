@@ -1,7 +1,7 @@
 /* The frame around the pages: navigation, top line, reading. */
 
 import { button, clock, h, icon, isNumber, setLook, valueColour } from './neu.js';
-import { app, applyLook, firstUnlock, kiosk, lasting, link, old, percent, put, state } from './core.js';
+import { app, applyLook, enlarge, firstUnlock, kiosk, lasting, link, old, percent, put, state } from './core.js';
 import { fanDetail, heat, machine, machines, overview, server, showFaults, summary, usage, usageDetail } from './pages.js';
 import { settings } from './settings.js';
 import { bindCare, tick, touched } from './care.js';
@@ -124,6 +124,7 @@ async function readHistory() {
 if (kiosk) document.body.classList.add('kiosk');
 setLook({ surface: 'dark' });
 bindCare();
+window.addEventListener('resize', enlarge); enlarge();
 // Taps inside the Home Assistant frame do not arrive here. That this window
 // loses the focus to it is the only sign.
 window.addEventListener('blur', () => { if (document.activeElement === frame && frame) touched(); });

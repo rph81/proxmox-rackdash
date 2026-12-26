@@ -5,7 +5,7 @@
  * a page cannot switch its light off. */
 
 import { clamp, clock, h, icon, isNumber } from './neu.js';
-import { app, percent, put, state } from './core.js';
+import { app, enlarged, percent, put, state } from './core.js';
 import { allFaults, summary } from './pages.js';
 
 const ORBIT = [[0, 0], [2, 0], [2, 2], [0, 2], [-2, 2], [-2, 0], [-2, -2], [0, -2], [2, -2], [3, 1], [-1, 3], [-3, -1], [1, -3]];
@@ -84,9 +84,10 @@ function saver(kind) {
 }
 
 function moveCard() {
+  const scale = enlarged();
   care.moved = Date.now();
-  card.style.setProperty('--x', `${Math.round(10 + Math.random() * Math.max(0, innerWidth - card.offsetWidth - 20))}px`);
-  card.style.setProperty('--y', `${Math.round(10 + Math.random() * Math.max(0, innerHeight - card.offsetHeight - 20))}px`);
+  card.style.setProperty('--x', `${Math.round(10 + Math.random() * Math.max(0, innerWidth / scale - card.offsetWidth - 20))}px`);
+  card.style.setProperty('--y', `${Math.round(10 + Math.random() * Math.max(0, innerHeight / scale - card.offsetHeight - 20))}px`);
 }
 
 function drawSaver() {

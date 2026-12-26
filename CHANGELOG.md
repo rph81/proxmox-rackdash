@@ -40,7 +40,7 @@ A new back end and a new interface. What the pages show can now be relied on.
 - `/healthz`, and the commands `rackdash key`, `rackdash pin` and `rackdash --check`.
 - A new interface with soft raised surfaces: black, white or
   automatic, dials, bars and fan columns coloured by their value, and one free
-  accent colour. It also fits a phone.
+  accent colour. It also fits a phone, and a large window shows it enlarged.
 - One line for the overall state, with the next steps at a tap.
 - Settings in five tabs that need no scrolling on the panel.
 - A fault wakes the resting screen. In the dark hours it shows only a dim red line

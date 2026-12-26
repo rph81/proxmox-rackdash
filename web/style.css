@@ -1,5 +1,5 @@
 /* The pages of RackDash. The material, dials and controls are in neu.css.
-   Drawn for a touchscreen of 1280 x 400; larger windows get more room, and
+   Drawn for a touchscreen of 1280 x 400; larger windows enlarge all of it, and
    narrow ones a single column with the pages at the bottom. */
 html,body{height:100%}
 body{overflow:hidden}
@@ -103,6 +103,8 @@ small.wrap{white-space:normal;font-size:13px;line-height:1.3}.stl.good{color:var
 .kiosk{user-select:none;-webkit-user-select:none}.kiosk *{cursor:none!important}
 
 @media(prefers-reduced-motion:reduce){#app{transition:none!important}}
+/* As tall as the content needs, in the middle of a large window. */
+@media(min-width:1001px){#app{max-height:560px;position:relative;top:max(0px,(100% - 560px)/2)}}
 @media(max-width:1000px){
   html,body{height:auto}body{overflow:auto}
   #app{display:block;height:auto;transform:none;padding-bottom:86px}main{overflow:visible}
