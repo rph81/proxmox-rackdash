@@ -10,6 +10,23 @@ and spike, and drive temperatures follow fan duty, so the dials and charts
 actually move the way they will in the rack.
 
     python3 tools/devsim.py --port 8080    # then open http://127.0.0.1:8080/
+
+Faults can be switched on, to see what the screen makes of them:
+
+    --fail storage,disks     these questions are answered with an error
+    --cut guests             these answers break off in the middle
+    --stop-fan 2             this fan stands still although it has power
+    --two-wire 3             this fan has no speed signal (default: 3)
+    --fan-api 1              the fan program is a version 1
+
+The names are those of the sources in /api/state: node, guests, storage, tasks,
+network, history, disks, version and fan. While it runs, the same switches can
+be changed with a PUT to /devsim on the port of the simulated Proxmox host:
+
+    {"fail": ["fan"], "cut": [], "stopped": [2], "two_wire": [3], "api": 2}
+
+Changes on the page need a key, as in the real program: "devsim-key". The
+address http://127.0.0.1:8080/#k=devsim-key unlocks the page at once.
 """
 
 from __future__ import annotations
@@ -28,11 +45,47 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from rackdash import collector as collector_module  # noqa: E402
+from rackdash import guard  # noqa: E402
+from rackdash.access import AccessFile, path_for  # noqa: E402
 from rackdash import config as config_module  # noqa: E402
 from rackdash.__main__ import main  # noqa: E402
 
 NODE = "pve"
 GIB = 1024 ** 3
+KEY = "devsim-key"
+
+# The switches described above.
+SWITCHES = {"fail": set(), "cut": set(), "stopped": set(), "two_wire": {3}, "api": 2}
+STOPPED_SINCE: dict = {}
+
+
+def set_switches(changes: dict) -> dict:
+    for name in ("fail", "cut", "stopped", "two_wire"):
+        if name in changes:
+            SWITCHES[name] = set(changes[name])
+    if "api" in changes:
+        SWITCHES["api"] = int(changes["api"])
+    for index in list(STOPPED_SINCE):
+        if index not in SWITCHES["stopped"]:
+            del STOPPED_SINCE[index]
+    for index in SWITCHES["stopped"]:
+        STOPPED_SINCE.setdefault(index, time.time())
+    return {name: sorted(value) if isinstance(value, set) else value
+            for name, value in SWITCHES.items()}
+
+
+def answer(handler, name: str, payload, status: int = 200) -> None:
+    """Send `payload`, or fail in the way that is switched on for `name`."""
+    if name in SWITCHES["fail"]:
+        payload, status = {"message": "simulated failure"}, 500
+    body = json.dumps(payload).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+    handler.wfile.write(body[:len(body) // 2] if name in SWITCHES["cut"] else body)
 
 GUESTS = [
     {"vmid": 100, "name": "truenas", "type": "qemu", "cores": 4, "maxmem": 16 * GIB,
@@ -56,11 +109,11 @@ GUESTS = [
 ]
 
 FAN_CHANNELS = [
-    {"index": 1, "name": "80mm x 3 - Drives Exhaust", "sensors": ["arcconf:1:max"], "type": "PWM",
+    {"index": 1, "name": "Drives", "sensors": ["arcconf:1:max"], "type": "PWM",
      "curve": [[35, 20], [40, 35], [45, 60], [50, 85], [55, 100]]},
-    {"index": 2, "name": "92mm x2 - Rear Exhaust", "sensors": ["hwmon:coretemp:temp1"], "type": "PWM",
+    {"index": 2, "name": "Rear", "sensors": ["hwmon:coretemp:temp1"], "type": "PWM",
      "curve": [[30, 20], [45, 40], [60, 70], [75, 100]]},
-    {"index": 3, "name": "SAS Card", "sensors": ["cpro:temp1"], "type": "DC (forced)",
+    {"index": 3, "name": "Controller", "sensors": ["cpro:temp1"], "type": "DC (forced)",
      "curve": [[25, 35], [35, 50], [45, 80], [55, 100]]},
     {"index": 4, "name": "Fan 4", "sensors": [], "type": None},
     {"index": 5, "name": "Fan 5", "sensors": [], "type": None},
@@ -78,6 +131,12 @@ SENSOR_CATALOG = [
     {"id": "arcconf:1:slot2", "label": "Disk · Slot 2 (/dev/sdb)", "source": "storage"},
     {"id": "arcconf:1:max", "label": "Disk · Hottest drive", "source": "storage"},
 ]
+
+
+def fan_rpm(index: int, duty: float) -> int:
+    if index in SWITCHES["stopped"] or index in SWITCHES["two_wire"]:
+        return 0
+    return int(300 + duty * 16)
 
 
 class World:
@@ -119,7 +178,7 @@ class World:
 
     def _fan_sample(self, stamp: float, temps: dict, duties: dict) -> dict:
         return {"t": stamp, "temps": temps,
-                "rpm": {str(i): (0 if i == 3 else int(300 + d * 16)) for i, d in duties.items()},
+                "rpm": {str(i): fan_rpm(i, d) for i, d in duties.items()},
                 "duty": {str(i): round(d, 1) for i, d in duties.items()}}
 
     def _seed_fan_history(self):
@@ -237,7 +296,15 @@ class World:
             self.duties[2] = _curve(self.temps["cpu"], [(30, 20), (45, 40), (60, 70), (75, 100)])
             self.duties[3] = _curve(self.temps["probe1"], [(25, 35), (35, 50), (45, 80), (55, 100)])
             for index, setting in FAN_SETTINGS.items():
-                if setting["mode"] == "fixed":
+                manual = OVERRIDES.get(index)
+                if manual and manual["until"] <= time.time():
+                    OVERRIDES.pop(index)
+                    manual = None
+                if index not in self.duties:
+                    continue
+                if manual:
+                    self.duties[index] = float(manual["duty"])
+                elif setting["mode"] == "fixed":
                     self.duties[index] = float(setting["fixed_duty"])
 
             now = time.time()
@@ -274,7 +341,7 @@ class World:
         with self.lock:
             return {
                 "cpu": round(self.cpu, 4),
-                "cpuinfo": {"cpus": 24, "model": "Intel(R) Xeon(R) Silver 4310 CPU @ 2.10GHz",
+                "cpuinfo": {"cpus": 24, "model": "Demo CPU, 12 cores",
                             "mhz": "2100.000", "sockets": 1},
                 "memory": {"total": int(self.mem_total), "used": int(self.mem_used),
                            "free": int(self.mem_total - self.mem_used)},
@@ -349,12 +416,21 @@ class FakeProxmox(BaseHTTPRequestHandler):
         pass
 
     def _json(self, data, status=200):
-        body = json.dumps({"data": data}).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        route = [p for p in urlparse(self.path).path.split("/") if p][2:]
+        names = {("status",): "node", ("rrddata",): "history", ("netstat",): "network",
+                 ("disks", "list"): "disks", ("storage",): "storage", ("tasks",): "tasks"}
+        name = {("version",): "version", ("nodes",): "node",
+                ("cluster", "resources"): "guests"}.get(tuple(route)) \
+            or names.get(tuple(route[2:]), "")
+        answer(self, name, {"data": data}, status)
+
+    def do_PUT(self):
+        """The switches, for the page tests."""
+        if urlparse(self.path).path != "/devsim":
+            self.send_error(404)
+            return
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        answer(self, "", set_switches(body))
 
     def do_GET(self):
         if not self.headers.get("Authorization", "").startswith("PVEAPIToken="):
@@ -420,11 +496,11 @@ class FakeProxmox(BaseHTTPRequestHandler):
                 return
             if tail == ["disks", "list"]:
                 self._json([
-                    {"devpath": "/dev/sda", "model": "MZILT800HBHQ0D3", "serial": "S1",
+                    {"devpath": "/dev/sda", "model": "Demo SAS SSD 800", "serial": "S1",
                      "size": 800 * GIB, "type": "ssd", "health": "PASSED", "wearout": 63},
-                    {"devpath": "/dev/sdb", "model": "MZILT800HBHQ0D3", "serial": "S2",
+                    {"devpath": "/dev/sdb", "model": "Demo SAS SSD 800", "serial": "S2",
                      "size": 800 * GIB, "type": "ssd", "health": "PASSED", "wearout": 71},
-                    {"devpath": "/dev/nvme0n1", "model": "Samsung SSD 980 PRO", "serial": "N1",
+                    {"devpath": "/dev/nvme0n1", "model": "Demo NVMe SSD 2T", "serial": "N1",
                      "size": 2000 * GIB, "type": "nvme", "health": "PASSED", "wearout": 94},
                 ]); return
             if len(tail) >= 3 and tail[0] in ("qemu", "lxc"):
@@ -442,6 +518,7 @@ class FakeProxmox(BaseHTTPRequestHandler):
 
 
 # Per-fan mode and fixed duty, changed by POST /api/fan/<n> like the real app.
+OVERRIDES: dict = {}                       # fan -> {"duty", "until"}, version 2 only
 FAN_SETTINGS = {f["index"]: {"mode": os.environ.get("DEVSIM_FAN_MODE")
                              or ("curve" if f["sensors"] else "off"), "fixed_duty": 50}
                 for f in FAN_CHANNELS}
@@ -453,32 +530,32 @@ class FakeFanctl(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    def _send(self, payload, status=200):
+        answer(self, "fan", payload, status)
 
     def do_POST(self):
-        path = urlparse(self.path).path
-        parts = path.strip("/").split("/")
-        if len(parts) != 3 or parts[:2] != ["api", "fan"] or not parts[2].isdigit():
-            self.send_error(404)
+        parts = urlparse(self.path).path.strip("/").split("/")
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        override = len(parts) == 4 and parts[3] == "override" and SWITCHES["api"] >= 2
+        if parts[:2] != ["api", "fan"] or not parts[2:3] or not parts[2].isdigit() \
+                or int(parts[2]) not in FAN_SETTINGS or not (override or len(parts) == 3):
+            self._send({"error": "Not found."}, 404)
             return
-        if (self.headers.get("Content-Type") or "").split(";")[0] != "application/json":
-            self.send_error(403, "body must be application/json")
+        if SWITCHES["api"] >= 2 and self.headers.get("Authorization") != f"Bearer {KEY}":
+            self._send({"error": "This change needs the key."}, 401)
             return
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}")
         index = int(parts[2])
         with WORLD.lock:
             setting = FAN_SETTINGS[index]
-            if body.get("mode") in ("curve", "fixed", "off"):
-                setting["mode"] = body["mode"]
-            if isinstance(body.get("fixed_duty"), (int, float)):
-                setting["fixed_duty"] = int(body["fixed_duty"])
+            if override:
+                OVERRIDES.pop(index, None)
+                if not body.get("clear"):
+                    OVERRIDES[index] = {"duty": body["duty"], "until": time.time() + body["seconds"]}
+            else:
+                if body.get("mode") in ("curve", "fixed", "off"):
+                    setting["mode"] = body["mode"]
+                if isinstance(body.get("fixed_duty"), (int, float)):
+                    setting["fixed_duty"] = int(body["fixed_duty"])
         self._send({"ok": True})
 
     def do_GET(self):
@@ -499,24 +576,14 @@ class FakeFanctl(BaseHTTPRequestHandler):
             self._send({"samples": picked})
             return
         if path != "/api/state":
-            self.send_error(404)
+            self._send({"error": "Not found."}, 404)
             return
         with WORLD.lock:
-            temps = {
-                "cpro:temp1": round(WORLD.temps["probe1"], 1),
-                "cpro:temp2": round(WORLD.temps["probe2"], 1),
-                "hwmon:coretemp:temp1": round(WORLD.temps["cpu"], 1),
-                "hwmon:coretemp:temp2": round(WORLD.temps["cpu"] - 1.5, 1),
-                "hwmon:acpitz:temp1": 27.8,
-                "hwmon:nvme:temp1": round(WORLD.temps["nvme"], 1),
-                "arcconf:1:slot1": round(WORLD.temps["disk1"], 1),
-                "arcconf:1:slot2": round(WORLD.temps["disk2"], 1),
-                "arcconf:1:max": round(max(WORLD.temps["disk1"], WORLD.temps["disk2"]), 1),
-            }
+            temps = WORLD.fan_temps()
             duties = dict(WORLD.duties)
 
         payload = {
-            "version": "1.4.2", "connected": True, "error": None, "warning": None,
+            "version": "1.7.1", "connected": True, "error": None, "warning": None,
             "time": time.time(), "temps": temps,
             "volts": {"+12V": 12.1, "+5V": 5.04, "+3.3V": 3.31},
             "device": {"backend": "hwmon", "device": "Corsair Commander Pro",
@@ -526,10 +593,10 @@ class FakeFanctl(BaseHTTPRequestHandler):
             "fans": [{"index": f["index"],
                       "duty": round(duties.get(f["index"], 0.0), 1),
                       "target": round(duties.get(f["index"], 0.0), 1),
-                      "rpm": (int(300 + duties.get(f["index"], 0) * 16) if f["type"] == "PWM"
-                              else 0 if f["type"] else None),
+                      "rpm": (fan_rpm(f["index"], duties.get(f["index"], 0.0))
+                              if f["type"] else None),
                       "control_temp": temps.get(f["sensors"][0]) if f["sensors"] else None,
-                      "override": False,
+                      "override": f["index"] in OVERRIDES,
                       "reason": (FAN_SETTINGS[f["index"]]["mode"] if FAN_SETTINGS[f["index"]]["mode"] != "curve"
                                  else "curve" if f["sensors"] else "no-sensors")}
                      for f in FAN_CHANNELS],
@@ -537,18 +604,18 @@ class FakeFanctl(BaseHTTPRequestHandler):
             "storage": {"enabled": True, "error": None, "stale": False,
                         "command": "/usr/Arcconf/arcconf", "age": 12.0,
                         "drives": [
-                            {"slot": 1, "path": "/dev/sda", "model": "MZILT800HBHQ0D3",
+                            {"slot": 1, "path": "/dev/sda", "model": "Demo SAS SSD 800",
                              "serial": "S1", "temperature": temps["arcconf:1:slot1"],
                              "temperature_max": 48, "temperature_threshold": 74,
                              "usage_remaining": 63, "power_on_hours": 43822,
                              "smart_warning": False},
-                            {"slot": 2, "path": "/dev/sdb", "model": "MZILT800HBHQ0D3",
+                            {"slot": 2, "path": "/dev/sdb", "model": "Demo SAS SSD 800",
                              "serial": "S2", "temperature": temps["arcconf:1:slot2"],
                              "temperature_max": 49, "temperature_threshold": 74,
                              "usage_remaining": 71, "power_on_hours": 43818,
                              "smart_warning": False},
                         ]},
-            # A 10G NIC in use and a 1G one with no cable, as on the real rack.
+            # A 10G NIC in use and a 1G one with no cable.
             "nics": [{"name": "eno1", "up": False, "speed_mbit": None, "state": "down"},
                      {"name": "enp1s0f0", "up": True, "speed_mbit": 10000, "state": "up"}],
             "config": {
@@ -565,12 +632,21 @@ class FakeFanctl(BaseHTTPRequestHandler):
                 "ui": {"chart_sensors": ["hwmon:nvme:temp1", "hwmon:acpitz:temp1"]},
             },
         }
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        if SWITCHES["api"] >= 2:
+            names = {f["index"]: f["name"] for f in FAN_CHANNELS}
+            payload.update({
+                "api": SWITCHES["api"], "version": "2.0.0", "loop_age": 0.5, "revision": "devsim",
+                "limits": {},
+                "alarms": [{"id": f"fan-{i}-stopped", "level": "bad", "since": since, "fan": i,
+                            "text": f"{names[i]} has stopped"}
+                           for i, since in sorted(STOPPED_SINCE.items()) if i in names]})
+            for fan in payload["fans"]:
+                index = fan["index"]
+                fan.update({"connected": fan["rpm"] is not None,
+                            "two_wire": index in SWITCHES["two_wire"],
+                            "stopped": index in SWITCHES["stopped"], "missing": [],
+                            "until": (OVERRIDES.get(index) or {}).get("until")})
+        self._send(payload)
 
 
 def serve(handler, port: int) -> ThreadingHTTPServer:
@@ -597,7 +673,16 @@ def run() -> int:
     parser.add_argument("--fan-port", type=int, default=18899)
     parser.add_argument("--config", default=None)
     parser.add_argument("--log-level", default="info")
+    names = lambda text: [part for part in text.split(",") if part]
+    numbers = lambda text: [int(part) for part in names(text)]
+    parser.add_argument("--fail", type=names, default=[], metavar="SOURCE[,...]")
+    parser.add_argument("--cut", type=names, default=[], metavar="SOURCE[,...]")
+    parser.add_argument("--stop-fan", type=numbers, default=[], metavar="N[,...]")
+    parser.add_argument("--two-wire", type=numbers, default=[3], metavar="N[,...]")
+    parser.add_argument("--fan-api", type=int, default=2, help="1, 2, or a higher unknown one")
     args = parser.parse_args()
+    set_switches({"fail": args.fail, "cut": args.cut, "stopped": args.stop_fan,
+                  "two_wire": args.two_wire, "api": args.fan_api})
 
     serve(FakeProxmox, args.pve_port)
     serve(FakeFanctl, args.fan_port)
@@ -618,15 +703,17 @@ def run() -> int:
     seeded = config_module.default_config()
     try:
         seeded = config_module.load(config_path)
-    except RuntimeError:
+    except (OSError, config_module.Damaged):
         pass
     seeded["proxmox"].update({
         "host": f"http://127.0.0.1:{args.pve_port}", "node": NODE,
         "token_id": "root@pam!rackdash", "token_secret": "simulated-secret",
         "verify_tls": False,
     })
-    seeded["fanctl"].update({"enabled": True, "url": f"http://127.0.0.1:{args.fan_port}"})
+    seeded["fanctl"].update({"enabled": True, "url": f"http://127.0.0.1:{args.fan_port}",
+                             "token": KEY})
     config_module.save(config_path, seeded)
+    AccessFile(path_for(config_path)).set_key_hash(guard.hash_key(KEY))
 
     try:
         return main(["--config", config_path, "--bind", args.bind,
