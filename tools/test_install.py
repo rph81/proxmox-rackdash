@@ -364,20 +364,20 @@ def test_install_trial():
 DESKTOP = """[Desktop Entry]
 Type=Application
 Name=rackdash
-Exec=chromium-browser --kiosk --app=http://127.0.0.1:8405/?kiosk=1 --noerrdialogs
+Exec=chromium-browser --kiosk --app=http://127.0.0.1:8407/?kiosk=1 --noerrdialogs
 """
 
 
 def test_install_desktop():
     print("installer: a touchscreen that the desktop starts")
     with _device() as d, FakeServer(pve_answers(), tls=certificate(d.root, "pve")) as pve:
-        port, name = 8405, "/home/demo/.config/autostart/rackdash.desktop"
+        port, name = 8407, "/home/demo/.config/autostart/rackdash.desktop"
         d.install_version_1(port, pve.url, kiosk=False)
         os.makedirs(os.path.dirname(d.path(name)))
         open(d.path(name), "w").write(DESKTOP)
         os.chmod(d.path(name), 0o644)
         other = d.path("/home/demo/.config/autostart/other.desktop")
-        open(other, "w").write("[Desktop Entry]\nExec=chromium http://192.0.2.1:8405/\n")
+        open(other, "w").write("[Desktop Entry]\nExec=chromium http://192.0.2.1:8407/\n")
         check("updated", d.run(), 0)
         start = d.read(name)
         check("the launcher is in front of the browser",
