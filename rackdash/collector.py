@@ -174,6 +174,8 @@ class Collector:
         """
         if self._stop.is_set():
             return "stopping"
+        if not self._threads:
+            return "the readers have not started"
         for source, thread in zip(self.sources.values(), self._threads):
             if not thread.is_alive() or source.stuck:
                 return f"the reader for {source.name} has stopped"

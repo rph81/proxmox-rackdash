@@ -34,7 +34,8 @@ from rackdash import proxmox  # noqa: E402
 from rackdash.history import Series  # noqa: E402
 from rackdash import host as host_module  # noqa: E402
 
-MODULES = ("selftest", "test_files", "test_settings", "test_sources", "test_clients", "test_guard", "test_install")
+MODULES = ("selftest", "test_files", "test_settings", "test_sources", "test_clients", "test_service", "test_guard",
+           "test_install")
 GIB = 1024 ** 3
 
 
