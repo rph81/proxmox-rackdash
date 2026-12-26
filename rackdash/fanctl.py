@@ -72,7 +72,7 @@ class Fanctl:
         return self._change(f"/api/fan/{int(index)}/override", {"clear": True})
 
     def resume_curve(self, index: int):
-        """Version 1 only: return a fan with a fixed speed to its curve."""
+        """Return a fan that is set to a fixed speed, without an end, to its curve."""
         return self._change(f"/api/fan/{int(index)}", {"mode": "curve"})
 
     # -- transport --------------------------------------------------------
@@ -267,8 +267,7 @@ def shape(state: dict, source: str = "fanctl-selected",
             "connected": connected,
             "two_wire": two_wire,
             "state": fan_state(connected, two_wire, snapshot),
-            "missing": [labels.get(sid, sid) for sid in snapshot.get("missing") or []
-                        if isinstance(sid, str)],
+            "missing": _missing_names(snapshot.get("missing")),
             "manual": bool(snapshot.get("override")),
             "until": until if _is_number(until) else None,
             "type": hardware.get("type") or "",
@@ -329,6 +328,16 @@ def fan_state(connected: bool, two_wire: bool, live: dict) -> str:
     if _is_number(live.get("duty")) and live["duty"] <= 0:
         return "off"
     return "no_signal"
+
+
+def _missing_names(raw) -> list:
+    """The sensors of a fan that no longer answer, by name."""
+    names = []
+    for item in raw if isinstance(raw, list) else []:
+        name = (item.get("label") or item.get("id")) if isinstance(item, dict) else item
+        if isinstance(name, str):
+            names.append(name[:100])
+    return names
 
 
 def count_fans(fans: list) -> dict:

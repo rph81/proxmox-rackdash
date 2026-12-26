@@ -224,6 +224,11 @@ def test_fan_versions():
     check("known numbers have no notice", (new["notice"], old["notice"]), (None, None))
     check("alarms are passed on", new["alarms"], [
         {"id": "fan-2-stopped", "level": "bad", "text": "Rear has stopped", "since": 900.0, "fan": 2}])
+    lost = fan_state(2)
+    lost["fans"][0]["missing"] = [{"id": "arcconf:1:max", "label": "Hottest drive", "since": 900.0,
+                                   "last": 41.0}, {"id": "cpro:temp1"}, 5, {}]
+    check("sensors that no longer answer have names", fanctl.shape(lost)["fans"][0]["missing"],
+          ["Hottest drive", "cpro:temp1"])
     check("malformed alarms are dropped",
           fanctl.shape(fan_state(2, alarms=["x", {"level": "bad"}, {"text": 5}]))["alarms"], [])
     check("a control that does not run", [fanctl.loop_problem(fan_state(2, loop_age=a)) is None
@@ -259,6 +264,12 @@ def test_fan_changes():
             refused(f"refused: {bad}", ValueError, lambda: c.set_fan(1, bad))
         c.set_fan(1, {"mode": "curve"})
         check("ended early", fan.requests[-1][3], {"clear": True})
+        fan.answers["/api/state"]["config"]["fans"][0]["mode"] = "fixed"
+        _poll(c, "fan")
+        c.set_fan(1, {"mode": "curve"})
+        check("a fan with a fixed speed in its settings returns to its curve too",
+              [r[1::2] for r in fan.requests[-2:]],
+              [("/api/fan/1/override", {"clear": True}), ("/api/fan/1", {"mode": "curve"})])
         refused("an unknown fan", ValueError, lambda: c.set_fan(9, {"mode": "curve"}), "no such fan")
         fan.modes["/api/fan/1/override"] = 401
         refused("a wrong key is named", SourceError,

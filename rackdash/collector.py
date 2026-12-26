@@ -433,10 +433,11 @@ class Collector:
                     "which ends it by itself after the chosen time")
             wish["duty"] = fanctl_module.bound_duty(wish["duty"], fan)
             client.manual(index, wish["duty"], wish["seconds"])
-        elif api < 2:
-            client.resume_curve(index)
         else:
-            client.end_manual(index)
+            if api >= 2:
+                client.end_manual(index)
+            if api < 2 or fan["mode"] == "fixed":
+                client.resume_curve(index)
         self._fan_history_cache.clear()
         self.sources["fan"].wake.set()
         return {"ok": True, "index": index, **wish}

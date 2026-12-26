@@ -19,6 +19,7 @@ import io
 import json
 import multiprocessing
 import os
+import re
 import sys
 import tempfile
 import time
@@ -515,6 +516,40 @@ def test_host_stats():
         if key not in reading:
             FAILURES.append(f"read() is missing {key}")
     print("  ok   read() returns the full shape")
+
+
+def test_documents():
+    print("guide, change log and CI")
+    from rackdash import __version__
+
+    def read(*parts):
+        with open(os.path.join(os.path.dirname(cfg.__file__), "..", *parts), encoding="utf-8") as handle:
+            return handle.read()
+    guide, installer = read("README.md"), read("install.sh")
+    setup = guide[guide.index("### 1."):guide.index("### 2.")]
+    check("the guide shows a read-only key with privilege separation",
+          ("--privsep 1" in setup, "--roles PVEAuditor" in setup, "--privsep 0" in guide,
+           "--tokens" in setup), (True, True, False, True))
+    check("and no key on a command line", "--token-secret" in guide, False)
+    options = set(re.findall(r"^    (--[a-z-]+)[)|]", installer, re.M))
+    used = set(re.findall(r"(--[a-z-]+)", " ".join(re.findall(r"install\.sh[^`\n]*(?:\\\n[^`\n]*)*", guide))))
+    check("every option in the guide exists", used - options - {"--trial"}, set())
+    check("the change log starts with this version",
+          re.search(r"^## \[(.*?)\]", read("CHANGELOG.md"), re.M)[1], __version__)
+    workflow = read(".github", "workflows", "test.yml")
+    actions = re.findall(r"uses: (\S+)", workflow)
+    check("every action is named by its commit",
+          (len(actions) > 0, [a for a in actions if not re.fullmatch(r"[\w/-]+@[0-9a-f]{40}", a)]), (True, []))
+    check("the page tests are required there", 'REQUIRE_CHROME: "1"' in workflow)
+    found = []
+    top = os.path.dirname(os.path.dirname(os.path.abspath(cfg.__file__)))
+    for folder, folders, names in os.walk(top):
+        folders[:] = [name for name in folders if name not in (".git", "__pycache__")]
+        for name in names:
+            if name.endswith((".py", ".md", ".sh", ".js", ".mjs", ".html", ".yml", ".service")):
+                with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                    found += [(name, a) for a in re.findall(r"\b(?:192\.168|10\.\d+)\.\d+\.\d+\b", handle.read())]
+    check("no address of a real home network anywhere", found, [])
 
 
 # --------------------------------------------------------------------------
