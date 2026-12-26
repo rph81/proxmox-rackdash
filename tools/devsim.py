@@ -26,7 +26,7 @@ be changed with a PUT to /devsim on the port of the simulated Proxmox host:
     {"fail": ["fan"], "cut": [], "stopped": [2], "two_wire": [3], "api": 2}
 
 Changes on the page need a key, as in the real program: "devsim-key". The
-address http://127.0.0.1:8080/#k=devsim-key unlocks the page at once.
+address http://127.0.0.1:8080/?kiosk=1#k=devsim-key unlocks the page at once.
 """
 
 from __future__ import annotations
@@ -649,8 +649,12 @@ class FakeFanctl(BaseHTTPRequestHandler):
         self._send(payload)
 
 
+class Server(ThreadingHTTPServer):
+    request_queue_size = 64                # the dashboard asks everything at the same time
+
+
 def serve(handler, port: int) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server = Server(("127.0.0.1", port), handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -692,6 +696,7 @@ def run() -> int:
     # The dashboard reads the real machine's vitals; on a laptop there is
     # nothing to read, so swap in a fake to exercise the header readouts.
     collector_module.HostStats = FakeHostStats
+    collector_module.FAULT_GRACE = 1.0     # nobody wants to wait for a simulated fault
 
     stop = threading.Event()
     threading.Thread(target=simulate, args=(stop,), daemon=True).start()

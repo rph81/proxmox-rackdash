@@ -25,6 +25,7 @@ from .sources import Source, overall
 LOG = logging.getLogger("rackdash.collector")
 
 LIVE_SECONDS = 300.0        # how much live detail the sparklines keep
+FAULT_GRACE = 20.0      # old values are a fault only when a second attempt failed too
 RRD_REFRESH = 60.0          # Proxmox RRD only advances once a minute
 # How long a detail view's history may be reused. Longer timeframes have
 # coarser buckets that advance less often, so they are fetched less often.
@@ -82,6 +83,7 @@ class Collector:
         self._fanctl = self._make_fanctl(self.config)
 
         self._netstat: tuple | None = None   # (when, cumulative bytes by guest)
+        self._message = ("", 0.0)            # what version 1 of the fan program complains about
         self._nics: tuple | None = None      # (when, network cards last reported)
         self._guest_cache = _Cache(64)
         self._rrd_cache = _Cache(8)
@@ -533,9 +535,13 @@ class Collector:
         """Everything that is wrong now, the worst and then the oldest first:
         {id, level: warn|bad, text, since, fan?}.
 
-        One list, so that every screen shows the same faults.
+        One list, so that every screen shows the same faults. A single question
+        that failed is not in it yet: its values are marked as old at once, but
+        it is no reason for a message, or to wake the screen at night.
         """
-        faults = [dict(cause) for cause in status["causes"]]
+        faults = [dict(cause) for cause in status["causes"]
+                  if cause["level"] == "bad" or not cause["since"]
+                  or time.time() - cause["since"] >= FAULT_GRACE]
         if self.settings.warning:
             faults.append({"id": "settings", "level": "bad", "text": self.settings.warning,
                            "since": self.settings.warning_since})
@@ -545,8 +551,11 @@ class Collector:
             faults.append({**alarm, "id": f"alarm:{alarm['id']}", "text": text})
         known = {alarm["text"] for alarm in temps["alarms"]}
         if temps.get("error") and temps["error"] not in known and fan["ok"]:
+            # Version 1 of the fan program does not say since when.
+            if self._message[0] != temps["error"]:
+                self._message = (temps["error"], time.time())
             faults.append({"id": "fan:message", "level": "warn", "text": temps["error"],
-                           "since": None})
+                           "since": self._message[1]})
         faults.sort(key=lambda f: (f["level"] != "bad", f["since"] or 0))
         return faults
 
@@ -557,7 +566,7 @@ class Collector:
         if api is None:
             reason = "The fan program has not answered yet"
         elif api < 2:
-            reason = "A manual speed needs version 2 of the fan program"
+            reason = "Manual needs version 2 of the fan program"
         elif api > fanctl_module.KNOWN_API:
             reason = temps["notice"]
         elif not config["fanctl"]["token"]:

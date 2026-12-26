@@ -202,9 +202,119 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error((payload && payload.error) || `HTTP ${response.status}`);
     error.status = response.status;
+    error.payload = payload;
     throw error;
   }
   return payload;
+}
+
+/* ------------------------------------------------------------------ keys */
+
+const isKiosk = new URLSearchParams(location.search).get('kiosk') === '1';
+
+/** Send a change. When it needs the key, ask for it once and try again. */
+async function change(path, method, body) {
+  const send = () => api(path, { method, body: JSON.stringify(body) });
+  try {
+    return await send();
+  } catch (error) {
+    if (error.status !== 401 && error.status !== 403) throw error;
+    if (!await askForKey(error.message)) throw error;
+    return send();
+  }
+}
+
+/** The launcher of the touchscreen passes the screen's own key after the `#`.
+ *  It is taken out of the address at once and exchanged for a session. */
+function takeScreenKey() {
+  const match = /^#k=([\w-]+)$/.exec(location.hash);
+  if (!match) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (!isKiosk) return;
+  const exchange = async () => {
+    try {
+      await api('/api/unlock', { method: 'POST', body: JSON.stringify({ key: match[1], remember: true }) });
+    } catch (error) {
+      // Refused for good, or only not reachable yet.
+      if (![400, 401, 403].includes(error.status)) setTimeout(exchange, 5000);
+    }
+  };
+  exchange();
+}
+
+/** A small dialog. `buttons` is [[label, value], ...]; resolves to the value. */
+function ask(title, text, buttons, field = null) {
+  return new Promise((resolve) => {
+    const dialog = el('dialog', { class: 'ask' });
+    const close = (value) => { dialog.close(); dialog.remove(); resolve(value); };
+    const form = el('form', {}, el('h2', { text: title }), el('p', { text }), field,
+      el('div', { class: 'ask-buttons' }, ...buttons.map(([label, value], index) => el('button', {
+        type: index === buttons.length - 1 ? 'submit' : 'button', text: label,
+        onclick: (event) => { event.preventDefault(); close(value); },
+      }))));
+    form.addEventListener('submit', (event) => event.preventDefault());
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(null); });
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+let asking = null;
+
+function askForKey(message) {
+  // Several changes can be refused at the same time; one dialog is enough.
+  if (!asking) asking = askForKeyNow(message).finally(() => { asking = null; });
+  return asking;
+}
+
+async function askForKeyNow(message) {
+  const access = (state.snapshot || {}).access || {};
+  if (isKiosk) {
+    await ask('This screen is locked', 'Restart the screen to unlock it again: '
+      + 'sudo systemctl restart rackdash-kiosk', [['Close', null]]);
+    return false;
+  }
+  if (!access.key_exists) {
+    await ask('This change needs a key', message, [['Close', null]]);
+    return false;
+  }
+  let text = 'Enter the RackDash key.';
+  for (;;) {
+    const input = el('input', { type: 'password', autocomplete: 'current-password', 'aria-label': 'Key' });
+    const remember = el('input', { type: 'checkbox' });
+    const field = el('div', {}, input, el('label', {}, remember, ' Remember this device'));
+    if (!await ask('This change needs the key', text, [['Cancel', null], ['Unlock', true]], field)) return false;
+    try {
+      await api('/api/unlock', { method: 'POST',
+                                 body: JSON.stringify({ key: input.value, remember: remember.checked }) });
+      return true;
+    } catch (error) { text = error.message; }
+  }
+}
+
+/* ------------------------------------------------------- age of the values */
+
+function fmtAge(seconds) {
+  if (seconds < 90) return `${Math.round(seconds)} s`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
+  if (seconds < 172800) return `${Math.round(seconds / 3600)} h`;
+  return `${Math.round(seconds / 86400)} days`;
+}
+
+/** "3 min old" while the values of a source are not current, otherwise "". */
+function oldNote(name) {
+  const source = ((state.snapshot || {}).sources || {})[name];
+  if (!source || !source.enabled || !source.stale) return '';
+  return isNum(source.age) ? `${fmtAge(source.age)} old` : 'no values yet';
+}
+
+/** Text of a tag, replaced by the age while its values are old. */
+function tagText(id, name, text) {
+  const node = document.getElementById(id);
+  const old = oldNote(name);
+  node.textContent = old || text;
+  node.classList.toggle('warn', Boolean(old));
 }
 
 /* Binary units, because that is what Proxmox reports and what df shows. */
@@ -1063,25 +1173,40 @@ function renderOverview() {
   const temps = snapshot.temps || {};
   const hottest = (temps.sensors || [])
     .filter((s) => isNum(s.value)).sort((a, b) => b.value - a.value)[0];
-  const fans = (temps.fans || []).filter((f) => f.connected && isNum(f.rpm));
 
-  const stat = (label, value, sub) => el('div', { class: 'stat' },
+  const stat = (label, value, sub, source, bad) => el('div', { class: `stat${bad ? ' bad' : ''}` },
     el('div', { class: 'stat-label', text: label }),
     el('div', { class: 'stat-value', text: value }),
-    el('div', { class: 'stat-sub', text: sub || '' }));
+    el('div', { class: `stat-sub${oldNote(source) ? ' old' : ''}`, text: oldNote(source) || sub || '' }));
 
   document.getElementById('overview-strip').replaceChildren(
     stat('Load average', load.length ? load.map((v) => v.toFixed(2)).join('  ') : '—',
-         system.cpus ? `${system.cpus} threads` : ''),
+         system.cpus ? `${system.cpus} threads` : '', 'node'),
     stat('Guests', `${running} / ${guests.length}`,
-         `${guests.filter((g) => g.type === 'VM').length} VM · ${guests.filter((g) => g.type === 'LXC').length} LXC`),
+         `${guests.filter((g) => g.type === 'VM').length} VM · ${guests.filter((g) => g.type === 'LXC').length} LXC`, 'guests'),
     stat('Fullest pool', fullest ? `${fullest.percent.toFixed(0)}%` : '—',
-         fullest ? `${fullest.name} · ${fmtBytes(fullest.total - fullest.used)} free` : 'no pools'),
+         fullest ? `${fullest.name} · ${fmtBytes(fullest.total - fullest.used)} free` : 'no pools', 'storage'),
     stat('Hottest sensor', hottest ? `${hottest.value.toFixed(1)}°` : '—',
-         hottest ? shortLabel(hottest.label, 26) : (temps.enabled ? 'no sensors' : 'fan app off')),
-    stat('Fans', fans.length ? `${Math.round(fans.reduce((a, f) => a + f.rpm, 0) / fans.length)} rpm` : '—',
-         fans.length ? `${fans.length} spinning` : 'not connected'),
+         hottest ? shortLabel(hottest.label, 26) : (temps.enabled ? 'no sensors' : 'fan app off'), 'fan'),
+    stat('Fans', ...fanSummary(temps)),
   );
+}
+
+/** [value, detail, source, bad] for the Fans box. A stopped fan is named; a
+ *  fan without a speed signal is never counted as turning. */
+function fanSummary(temps) {
+  const count = temps.count || {};
+  const turning = (temps.fans || []).filter((f) => f.state === 'turning' && isNum(f.rpm));
+  const quiet = (count.two_wire || 0) + (count.no_signal || 0);
+  const parts = [`${count.turning || 0} turning`];
+  if (count.two_wire) parts.push(`${count.two_wire} 2-wire`);
+  if (count.no_signal) parts.push(`${count.no_signal} no signal`);
+  if (count.off) parts.push(`${count.off} off`);
+  const stopped = count.stopped_names || [];
+  if (stopped.length) return [stopped.join(', '), `stopped · ${parts.join(' · ')}`, 'fan', true];
+  const average = turning.length
+    ? `${Math.round(turning.reduce((a, f) => a + f.rpm, 0) / turning.length)} rpm` : '—';
+  return [average, turning.length + quiet + (count.off || 0) ? parts.join(' · ') : 'not connected', 'fan', false];
 }
 
 /* ------------------------------------------------------------ performance */
@@ -1111,7 +1236,7 @@ function renderPerformance() {
   cpuDial.update({ percent: cpu, value: cpu, unit: '%', decimals: 1,
                    color: usageColor(cpu), blank: cpu === null });
   mountDial('perf-cpu-dial', cpuDial);
-  document.getElementById('perf-cpu-tag').textContent = system.cpus ? `${system.cpus} threads` : '';
+  tagText('perf-cpu-tag', 'node', system.cpus ? `${system.cpus} threads` : '');
 
   const load = system.load || [];
   setKv('perf-cpu-kv', [
@@ -1130,7 +1255,7 @@ function renderPerformance() {
   memDial.update({ percent: memory.percent, value: memory.percent, unit: '%', decimals: 1,
                    color: usageColor(memory.percent), blank: !isNum(memory.percent) });
   mountDial('perf-mem-dial', memDial);
-  document.getElementById('perf-mem-tag').textContent = memory.total ? fmtBytes(memory.total) : '';
+  tagText('perf-mem-tag', 'node', memory.total ? fmtBytes(memory.total) : '');
   setKv('perf-mem-kv', [
     ['Used', memory.total ? `${fmtBytes(memory.used)} / ${fmtBytes(memory.total)}` : '—'],
     ['Free', memory.total ? fmtBytes(memory.total - memory.used) : '—'],
@@ -1152,7 +1277,7 @@ function renderPerformance() {
     color: usageColor(known ? (total / linkBytes) * 100 : 0), blank: !known,
   });
   mountDial('perf-net-dial', netDial);
-  document.getElementById('perf-net-tag').textContent = '1 min avg';
+  tagText('perf-net-tag', 'history', '1 min avg');
 
   const peakIn = seriesStats(rrd.time, rrd.netin, Date.now() / 1000 - USAGE_RANGE).max;
   const peakOut = seriesStats(rrd.time, rrd.netout, Date.now() / 1000 - USAGE_RANGE).max;
@@ -1417,6 +1542,11 @@ const FAN_REASONS = {
   'sensors-unavailable': ['sensor lost → failsafe', 'bad'],
   emergency: ['emergency · over temp', 'bad'],
 };
+// What is known about a fan that reports no speed. Only the fan program can
+// say that one has stopped; 0 rpm alone does not prove it.
+const FAN_STATES = { stopped: 'stopped', two_wire: '2-wire', no_signal: 'no signal', off: 'off' };
+const FAN_STATE_TEXT = { stopped: 'stopped', two_wire: 'none (2-wire fan)', no_signal: 'no speed signal',
+                         off: 'off', absent: '—' };
 const MIX_LABEL = { max: 'hottest', avg: 'average', min: 'coolest' };
 
 const tempsRange = () => (state.config && state.config.ui.temps_range) || 3600;
@@ -1542,8 +1672,8 @@ function renderTemps() {
 
   const fans = temps.fans || [];
   const container = document.getElementById('temps-fans');
-  document.getElementById('temps-fan-tag').textContent =
-    temps.connected ? `${fans.filter((f) => f.connected).length} connected` : 'no device';
+  tagText('temps-fan-tag', 'fan',
+    temps.connected ? `${fans.filter((f) => f.connected).length} connected` : 'no device');
   if (!fans.length) {
     container.replaceChildren(el('div', { class: 'empty',
       text: temps.enabled ? 'fan controller unreachable' : 'fan app disabled' }));
@@ -1555,20 +1685,21 @@ function renderTemps() {
     bar.style.width = `${clamp(duty, 0, 100)}%`;
     bar.style.background = usageColor(duty);
     const node = el('div', {
-      class: `fan${fan.connected ? '' : ' off'}`, role: 'button', tabindex: '0',
+      class: `fan${fan.connected ? '' : ' off'}${fan.state === 'stopped' ? ' bad' : ''}`, role: 'button', tabindex: '0',
       onclick: () => openFan(fan.index),
     },
       el('div', { class: 'fan-name', text: fan.name }),
       el('div', { class: 'fan-value' }),
       el('div', { class: 'fan-bar' }, bar));
     const value = node.querySelector('.fan-value');
-    if (fan.connected && isNum(fan.rpm) && (fan.rpm > 0 || duty === 0)) {
+    if (fan.state === 'turning') {
       value.append(document.createTextNode(String(fan.rpm)),
                    el('small', { text: ' rpm  ' }),
                    document.createTextNode(duty.toFixed(0)),
                    el('small', { text: '%' }));
     } else if (fan.connected) {
-      value.append(document.createTextNode(duty.toFixed(0)), el('small', { text: '%' }));
+      value.append(document.createTextNode(FAN_STATES[fan.state] || '—'),
+                   el('small', { text: ` ${duty.toFixed(0)}%` }));
     } else {
       value.append(el('small', { text: 'not connected' }));
     }
@@ -1606,10 +1737,10 @@ function fanControlSeries(fan, history) {
   });
 }
 
-/* ------------------------------------------------ fan mode & fixed duty */
+/* ----------------------------------------------------------- manual speed */
 
 // A change is shown at once and held for a few seconds, so the next poll,
-// which may still carry the old value, cannot flick the toggle or the slider
+// which may still carry the old value, cannot flick the buttons or the slider
 // back while the fan app catches up.
 const FAN_PENDING_MS = 6000;
 const FAN_SLIDE_DEBOUNCE_MS = 250;
@@ -1617,10 +1748,7 @@ const FAN_SLIDE_DEBOUNCE_MS = 250;
 function withPendingFan(fan) {
   const pending = state.fanPending;
   if (!fan || !pending || pending.index !== fan.index || Date.now() > pending.until) return fan;
-  const merged = Object.assign({}, fan, pending.changes);
-  if (merged.mode === 'fixed') merged.reason = 'fixed';
-  else if (merged.mode === 'curve' && fan.reason === 'fixed') merged.reason = 'curve';
-  return merged;
+  return Object.assign({}, fan, pending.changes);
 }
 
 function fanDutyBounds(fan) {
@@ -1629,13 +1757,11 @@ function fanDutyBounds(fan) {
   return [low, Math.max(low, high)];
 }
 
-async function sendFanChange(index, changes) {
-  const previous = state.fanPending && state.fanPending.index === index ? state.fanPending.changes : {};
-  state.fanPending = { index, changes: Object.assign({}, previous, changes),
-                       until: Date.now() + FAN_PENDING_MS };
+async function sendFanChange(index, request, shown) {
+  state.fanPending = { index, changes: shown, until: Date.now() + FAN_PENDING_MS };
   renderTemps();
   try {
-    await api(`/api/fan/${index}`, { method: 'POST', body: JSON.stringify(changes) });
+    await change(`/api/fan/${index}`, 'POST', request);
     if (state.fanPending && state.fanPending.index === index) {
       state.fanPending.until = Date.now() + FAN_PENDING_MS;
     }
@@ -1646,32 +1772,48 @@ async function sendFanChange(index, changes) {
   }
 }
 
-function setFanMode(mode) {
-  const raw = ((state.snapshot.temps || {}).fans || []).find((f) => f.index === state.fanDetail);
-  const fan = withPendingFan(raw);
-  if (!fan || fan.mode === mode) return;
-  const changes = { mode };
-  if (mode === 'fixed') {
-    // Start fixed at the duty the fan is running now, so switching modes
-    // never makes it lurch; the slider then moves it from there.
-    const [low, high] = fanDutyBounds(fan);
-    const start = isNum(fan.duty) ? fan.duty : fan.fixed_duty;
-    changes.fixed_duty = Math.round(clamp(isNum(start) ? start : 50, low, high));
+/** Every manual speed has an end, after which the fan follows its curve. */
+function setManual(index, duty, seconds) {
+  state.manualSeconds = seconds;
+  sendFanChange(index, { duty, seconds },
+                { manual: true, duty, until: Date.now() / 1000 + seconds });
+}
+
+const openFanNow = () =>
+  withPendingFan(((state.snapshot.temps || {}).fans || []).find((f) => f.index === state.fanDetail));
+
+function setFanMode(button) {
+  const fan = openFanNow();
+  if (!fan) return;
+  if (button.dataset.mode === 'curve') {
+    if (fan.manual || fan.mode !== 'curve') {
+      sendFanChange(fan.index, { mode: 'curve' },
+                    { manual: false, until: null, mode: 'curve', reason: 'curve' });
+    }
+    return;
   }
-  sendFanChange(fan.index, changes);
+  // Start at the duty the fan is running now, so that it never lurches; the
+  // slider then moves it from there.
+  const [low, high] = fanDutyBounds(fan);
+  setManual(fan.index, Math.round(clamp(isNum(fan.duty) ? fan.duty : 50, low, high)),
+            Number(button.dataset.seconds));
 }
 
 function bindFanControls() {
   document.querySelectorAll('#fd-mode button').forEach((button) => {
-    button.addEventListener('click', () => setFanMode(button.dataset.mode));
+    button.addEventListener('click', () => setFanMode(button));
   });
   const slider = document.getElementById('fd-fixed');
   let timer = null;
   const send = () => {
     clearTimeout(timer);
     timer = null;
-    if (state.fanDetail === null || state.fanDetail === undefined) return;
-    sendFanChange(state.fanDetail, { fixed_duty: Number(slider.value) });
+    const fan = openFanNow();
+    // The time that is left stays; only the duration buttons start it again.
+    if (!fan || !fan.manual) return;
+    const left = isNum(fan.until) ? Math.round(fan.until - Date.now() / 1000) : 1800;
+    sendFanChange(fan.index, { duty: Number(slider.value), seconds: clamp(left, 60, 14400) },
+                  { manual: true, duty: Number(slider.value), until: fan.until });
   };
   // Applied while sliding, not on release: a short debounce keeps a drag
   // from sending a request per pixel, and the release sends the final value.
@@ -1688,26 +1830,33 @@ function bindFanControls() {
 }
 
 function renderFanControls(fan) {
+  const manual = (state.snapshot.temps || {}).manual || {};
+  const seconds = state.manualSeconds;
   document.querySelectorAll('#fd-mode button').forEach((button) => {
-    button.setAttribute('aria-pressed', String(button.dataset.mode === fan.mode));
+    const isCurve = button.dataset.mode === 'curve';
+    button.hidden = !isCurve && !manual.offered;
+    button.setAttribute('aria-pressed', String(isCurve ? fan.mode === 'curve' && !fan.manual
+      : Boolean(fan.manual) && Number(button.dataset.seconds) === seconds));
   });
-  const fixed = fan.mode === 'fixed';
-  document.getElementById('fd-fixed-row').hidden = !fixed;
-  if (!fixed) return;
+  const note = document.getElementById('fd-manual-note');
+  note.hidden = Boolean(manual.offered);
+  note.textContent = manual.reason || '';
+  document.getElementById('fd-fixed-row').hidden = !fan.manual;
+  if (!fan.manual) return;
   const slider = document.getElementById('fd-fixed');
   const [low, high] = fanDutyBounds(fan);
   slider.min = String(low);
   slider.max = String(high);
   // Never move the thumb out from under a finger.
   if (!state.fanSliding) {
-    slider.value = String(isNum(fan.fixed_duty) ? fan.fixed_duty : low);
+    slider.value = String(isNum(fan.duty) ? Math.round(fan.duty) : low);
     document.getElementById('fd-fixed-out').textContent = `${slider.value}%`;
   }
 }
 
 function renderFanDetail() {
   const temps = state.snapshot.temps || {};
-  const fan = withPendingFan((temps.fans || []).find((f) => f.index === state.fanDetail));
+  const fan = openFanNow();
   if (!fan) {                                   // the channel went away
     state.fanDetail = null;
     document.getElementById('temps-main').hidden = false;
@@ -1722,7 +1871,13 @@ function renderFanDetail() {
   document.getElementById('fd-title').textContent = fan.name;
   const typeTag = document.getElementById('fd-type');
   typeTag.textContent = fan.connected ? (fan.type || 'connected') : 'not connected';
-  const [reasonText, reasonClass] = FAN_REASONS[fan.reason] || [fan.reason || '—', ''];
+  let [reasonText, reasonClass] = FAN_REASONS[fan.reason] || [fan.reason || '—', ''];
+  if (fan.manual && isNum(fan.until)) {
+    reasonText = `manual until ${fmtClock(new Date(fan.until * 1000), ui.clock_24h)}`;
+    reasonClass = '';
+  }
+  if (fan.state === 'stopped') [reasonText, reasonClass] = ['stopped', 'bad'];
+  if (oldNote('fan')) [reasonText, reasonClass] = [oldNote('fan'), 'warn'];
   const reasonTag = document.getElementById('fd-reason');
   reasonTag.textContent = reasonText;
   reasonTag.className = `tag ${reasonClass}`;
@@ -1744,20 +1899,14 @@ function renderFanDetail() {
   const dutyValues = history ? history.duty[key] : null;
   const rpmStats = seriesStats(history && history.time, rpmValues);
   const dutyStats = seriesStats(history && history.time, dutyValues);
-  // A 2-wire fan has no tachometer wire, so the controller reports 0 rpm while
-  // it is plainly running. Only a channel that has ever reported a speed is
-  // treated as having one; otherwise a flat zero line would claim the fan is
-  // stalled when it simply cannot say.
+  // Without a single reported speed there is nothing to draw or to average: a
+  // flat zero line would claim that the fan stands still.
   const everSpun = (isNum(fan.rpm) && fan.rpm > 0) || (rpmStats.count > 0 && rpmStats.max > 0);
-  const speedText = !fan.connected ? '—'
-    : everSpun ? `${isNum(fan.rpm) ? fan.rpm : 0} rpm`
-    : (isNum(duty) && duty > 0 ? 'no speed signal' : 'stopped');
+  const speedText = fan.state === 'turning' ? `${fan.rpm} rpm` : (FAN_STATE_TEXT[fan.state] || '—');
   const labels = (fan.sensor_labels || []).map((l) => shortLabel(l, 16));
   renderFanControls(fan);
-  // The toggle states the mode, so the list drops that row; in fixed mode the
-  // slider takes the room, and the stop threshold, which only a curve uses,
-  // makes way for it.
-  const fixed = fan.mode === 'fixed';
+  // The slider takes the room of the stop threshold, which only a curve uses.
+  const fixed = fan.manual || fan.mode === 'fixed';
   setKv('fd-kv', [
     ['Speed', speedText],
     ['Follows', labels.length > 1 ? `${MIX_LABEL[fan.mix] || fan.mix} of ${labels.length}`
@@ -1791,7 +1940,8 @@ function renderFanDetail() {
     series: history && everSpun
       ? [chartSeries(rpmValues, roleColor(1), 'rpm', { times: history.time })] : [],
     empty: !fan.connected ? 'channel not connected'
-      : !everSpun ? 'no speed signal · 2-wire fans have no tachometer'
+      : fan.state === 'two_wire' ? 'a 2-wire fan does not report its speed'
+      : !everSpun ? 'no speed signal'
       : (state.fanHistoryError || 'loading history…'),
   });
   document.getElementById('fd-rpm-note').textContent = everSpun && isNum(rpmStats.avg)
@@ -1947,8 +2097,8 @@ function renderVms() {
   const visible = guests.filter((g) => vmFilter === 'all'
     || (vmFilter === 'running' ? g.status === 'running' : g.status !== 'running'));
 
-  document.getElementById('vm-count').textContent =
-    `${guests.filter((g) => g.status === 'running').length} running of ${guests.length}`;
+  tagText('vm-count', 'guests',
+    `${guests.filter((g) => g.status === 'running').length} running of ${guests.length}`);
   document.querySelectorAll('#vm-filter button').forEach((button) => {
     button.setAttribute('aria-pressed', String(button.dataset.filter === vmFilter));
   });
@@ -2146,7 +2296,7 @@ function renderProxmox() {
   ]);
 
   const pools = (snapshot.storage || []).filter((p) => p.total > 0);
-  document.getElementById('pve-storage-tag').textContent = `${pools.length} pools`;
+  tagText('pve-storage-tag', 'storage', `${pools.length} pools`);
   const storageNode = document.getElementById('pve-storage');
   if (!pools.length) {
     storageNode.replaceChildren(el('div', { class: 'empty', text: 'no storage reported' }));
@@ -2166,8 +2316,8 @@ function renderProxmox() {
   const talkers = snapshot.talkers || [];
   const tasks = snapshot.tasks || [];
   const tasksNode = document.getElementById('pve-tasks');
-  document.getElementById('pve-tasks-tag').textContent = talkers.length
-    ? `top talker ${talkers[0].name}` : `${tasks.length} recent`;
+  tagText('pve-tasks-tag', 'tasks', talkers.length && !oldNote('network')
+    ? `top talker ${talkers[0].name}` : `${tasks.length} recent`);
 
   if (!tasks.length) {
     tasksNode.replaceChildren(el('div', { class: 'empty', text: 'no recent tasks' }));
@@ -2181,13 +2331,39 @@ function renderProxmox() {
 
 /* --------------------------------------------------------------- settings */
 
-async function saveConfig(patch) {
+let saving = Promise.resolve();
+
+/** Save settings, one after the other, each based on the result before. */
+function saveConfig(patch) {
+  const result = saving.then(() => saveNow(patch));
+  saving = result.catch(() => {});
+  return result;
+}
+
+async function saveNow(patch) {
+  const send = (revision) => change('/api/config', 'PUT', Object.assign({ revision }, patch));
   try {
-    const saved = await api('/api/config', { method: 'PUT', body: JSON.stringify(patch) });
+    let saved;
+    try {
+      saved = await send(state.config.revision);
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      const present = error.payload.config;
+      if (!await ask('The settings were changed elsewhere',
+        'Another device has saved settings in the meantime. Its changes stay; '
+        + 'only the setting you just changed would be replaced.',
+        [['Discard mine', false], ['Save mine', true]])) {
+        state.config = present;
+        applyTheme();
+        render();
+        return present;
+      }
+      saved = await send(present.revision);
+    }
     state.config = saved;
     return saved;
   } catch (error) {
-    toast(error.message, true);
+    toast(`Not saved: ${error.message.replace(/^Not saved: /, '')}`, true);
     throw error;
   }
 }
@@ -2308,7 +2484,7 @@ function renderSettings() {
   const temps = snapshot.temps || {};
   setKv('set-sources', [
     ['Proxmox', state.config.proxmox.host || 'not set'],
-    ['Status', pve.error ? 'error' : (pve.ok ? `ok · ${pve.node}` : 'connecting')],
+    ['Status', (snapshot.status || {}).level === 'ok' ? `ok · ${pve.node}` : (snapshot.status || {}).text || '—'],
     ['Token', state.config.proxmox.token_secret === 'set' ? 'configured' : 'missing'],
     ['Fan app', state.config.fanctl.url || 'not set'],
     ['Sensors', temps.error ? 'error' : `${(temps.sensors || []).length} shown`],
@@ -2625,6 +2801,8 @@ function bindSettings() {
     const typed = event.target.value.trim();
     saveConfig({ homeassistant: { url: typed } }).then((saved) => {
       if (typed && !saved.homeassistant.url) toast('Not a valid http(s) URL', true);
+      // Which address may be framed is decided when the page is loaded.
+      else { location.reload(); return; }
       event.target.blur();
       render();
     }).catch(() => {});
@@ -2791,16 +2969,16 @@ function updateSaverCard() {
   const hotAt = ui.temp_stops.length ? ui.temp_stops[ui.temp_stops.length - 1][0] : 80;
 
   document.getElementById('saver-clock').textContent = fmtClock(new Date(), ui.clock_24h);
-  document.getElementById('saver-dot').className = `dot ${pve.ok ? 'on' : 'off'}`;
+  document.getElementById('saver-dot').className = `dot ${statusDot(snapshot)}`;
   const parts = [pve.node || 'proxmox'];
-  if (!pve.ok) parts.push('unreachable');
+  if (!pve.ok) parts.push(oldNote('node') || 'not reachable');
   if (isNum(system.cpu)) parts.push(`CPU ${Math.round(system.cpu)}%`);
   if (hottest) parts.push(`${Math.round(hottest.value)}°`);
   if (guests.length) parts.push(`${guests.filter((g) => g.status === 'running').length}/${guests.length} up`);
   document.getElementById('saver-text').textContent = parts.join(' · ');
   // Still a status display: anything wrong turns the card red.
   document.getElementById('saver').classList.toggle('alert',
-    !pve.ok || (hottest && hottest.value >= hotAt));
+    !pve.ok || (snapshot.faults || []).length > 0 || (hottest && hottest.value >= hotAt));
 }
 
 function startRefresh(minutes) {
@@ -2862,7 +3040,7 @@ function render() {
 
   const pve = snapshot.proxmox || {};
   const dot = document.getElementById('conn-dot');
-  dot.className = `dot ${pve.ok ? 'on' : 'off'}`;
+  dot.className = `dot ${statusDot(snapshot)}`;
   document.getElementById('conn-host').textContent =
     pve.node || (state.config.proxmox.host || 'not configured').replace(/^https?:\/\//, '');
   document.getElementById('conn-sub').textContent = pve.release ? `VE ${pve.release}` : '';
@@ -2875,11 +3053,16 @@ function render() {
 
   renderPi(snapshot.pi || {});
 
+  // The worst fault, and how many more there are.
+  const faults = snapshot.faults || [];
+  const notice = (snapshot.temps || {}).notice;
   const banner = document.getElementById('banner');
-  const problem = snapshot.warning || pve.error
-    || (snapshot.temps && snapshot.temps.enabled && snapshot.temps.error);
-  banner.hidden = !problem;
-  if (problem) banner.textContent = problem;
+  banner.hidden = !faults.length && !notice;
+  banner.classList.toggle('warn', !faults.length || faults[0].level === 'warn');
+  if (!banner.hidden) {
+    banner.textContent = faults.length
+      ? faults[0].text + (faults.length > 1 ? ` (and ${faults.length - 1} more)` : '') : notice;
+  }
 
   switch (state.page) {
     case 'overview': renderOverview(); break;
@@ -2890,6 +3073,15 @@ function render() {
     case 'settings': renderSettings(); break;
   }
   syncHomeAssistant();
+}
+
+/** Green only when every value is current and no fault is reported. */
+function statusDot(snapshot) {
+  const faults = snapshot.faults || [];
+  if (faults.some((fault) => fault.level === 'bad')) return 'off';
+  const level = (snapshot.status || {}).level;
+  if (faults.length || level === 'old') return 'warn';
+  return level === 'ok' ? 'on' : '';
 }
 
 /** The Pi's own temperature, CPU and GPU. Distinct from the Proxmox numbers,
@@ -2964,6 +3156,8 @@ async function poll() {
   } catch (error) {
     const banner = document.getElementById('banner');
     banner.hidden = false;
+    banner.classList.remove('warn');
+    document.getElementById('conn-dot').className = 'dot off';
     banner.textContent = `Cannot reach the dashboard service: ${error.message}`;
   }
 }
@@ -2992,7 +3186,8 @@ function tickClock() {
 /* ------------------------------------------------------------------- main */
 
 function main() {
-  if (new URLSearchParams(location.search).get('kiosk') === '1') {
+  takeScreenKey();
+  if (isKiosk) {
     document.body.classList.add('kiosk');
   }
   buildNav();

@@ -321,6 +321,7 @@ def test_fan_key_stays():
 
 def test_fan_values_grow_old():
     print("fan program: old values and faults in one list")
+    grace, collector_module.FAULT_GRACE = collector_module.FAULT_GRACE, -1.0
     with folder() as tmp, _fan_program(2) as fan, FakeServer(pve_answers()) as pve:
         c = Collector(settings_file(tmp, pve=pve.url, fan=fan.url))
         shot = _poll(c)
@@ -334,6 +335,12 @@ def test_fan_values_grow_old():
               (shot["temps"]["ok"], shot["temps"]["stale"], len(shot["temps"]["fans"])), (False, True, 4))
         check("the network cards share the cause", len(shot["status"]["causes"]), 1)
         pve.modes[NODE + "/storage"] = 500
+        collector_module.FAULT_GRACE = grace
+        shot = _poll(c, "storage")
+        check("one failed question is marked as old, but is no fault yet",
+              (shot["sources"]["storage"]["stale"], [f["id"] for f in shot["faults"]]),
+              (True, ["alarm:fan-2-stopped"]))
+        collector_module.FAULT_GRACE = -1.0
         shot = _poll(c, "storage")
         check("the worst first", [f["level"] for f in shot["faults"]], ["bad", "warn", "warn"])
         check("an alarm that cannot be confirmed says so", "last known" in shot["faults"][0]["text"])

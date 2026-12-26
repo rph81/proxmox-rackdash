@@ -123,14 +123,16 @@
         <div class="panel detail-side">
           <div class="fd-dials" id="fd-dials"></div>
           <div class="fd-mode">
-            <span class="fd-mode-label">Mode</span>
             <div class="seg" id="fd-mode">
               <button type="button" data-mode="curve">Curve</button>
-              <button type="button" data-mode="fixed">Fixed</button>
+              <button type="button" data-seconds="1800">30 min</button>
+              <button type="button" data-seconds="3600">1 h</button>
+              <button type="button" data-seconds="14400">4 h</button>
             </div>
+            <span class="hint" id="fd-manual-note" hidden></span>
           </div>
           <div class="fd-fixed" id="fd-fixed-row" hidden>
-            <input type="range" id="fd-fixed" min="0" max="100" step="1" aria-label="Fixed duty">
+            <input type="range" id="fd-fixed" min="0" max="100" step="1" aria-label="Manual speed in percent">
             <span class="readout" id="fd-fixed-out">—</span>
           </div>
           <div class="kv detail-kv" id="fd-kv"></div>
@@ -422,7 +424,7 @@
         <div class="field">
           <label for="set-ha-url">Dashboard URL</label>
           <input type="text" id="set-ha-url" spellcheck="false" autocomplete="off"
-                 placeholder="http://192.168.1.89/home/overview">
+                 placeholder="http://192.0.2.20/home/overview">
         </div>
         <p class="hint">
           Adds a Home Assistant page showing this dashboard. Leave blank to hide it.
