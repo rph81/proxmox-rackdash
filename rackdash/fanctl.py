@@ -1,29 +1,36 @@
-"""Client for the corsair-fanctl daemon.
+"""Client for corsair-fanctl, the program that controls the fans.
 
 The dashboard shows *the temperatures you chose to control fans with*, not
 every sensor on the host.  corsair-fanctl already holds that decision: each fan
-carries a list of sensor ids, a catalog of id -> human label, and the live
-readings.  Reading its `/api/state` therefore keeps the two apps in step with
-no configuration of its own — tick a new sensor in the fan UI and it appears
-here on the next poll.
+carries a list of sensor ids, a catalogue of id and label, and the live
+readings.  Reading its `/api/state` keeps the two programs in step without any
+configuration here.
+
+The exchange format is numbered.  `api: 2` belongs to corsair-fanctl 2; an
+answer without the number comes from version 1.  A number this program does not
+know is read as far as it is understood, and nothing is changed there.
 
 See https://github.com/rph81/corsair-fanctl.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import socket
-import urllib.error
 import urllib.parse
-import urllib.request
+
+from . import transport
+from .sources import SourceError
 
 LOG = logging.getLogger("rackdash.fanctl")
 
+KNOWN_API = 2
+MANUAL_MIN_SECONDS = 60
+MANUAL_MAX_SECONDS = 4 * 3600
+LOOP_LIMIT = 15.0            # seconds without a control step before values count as old
 
-class FanctlError(RuntimeError):
-    """Raised when the fan controller cannot be reached."""
+
+class FanctlError(SourceError):
+    """Raised when the fan program cannot be reached or refuses a request."""
 
 
 class Fanctl:
@@ -31,102 +38,141 @@ class Fanctl:
         self.url = (url or "").rstrip("/")
         self.token = token or ""
         self.timeout = timeout
+        self._key_for_reading = False
 
     @property
     def configured(self) -> bool:
         return bool(self.url)
 
     def state(self) -> dict:
-        payload = self._get("/api/state")
+        payload = self._read("/api/state")
         if not isinstance(payload, dict):
-            raise FanctlError("fan controller returned an unexpected payload")
+            raise FanctlError("The fan program sent an unexpected answer")
         return payload
 
     def history(self, since: float, points: int = 400) -> list:
-        """The fan app's own recorded samples since `since` (epoch seconds).
+        """The recorded samples since `since` (epoch seconds).
 
         corsair-fanctl keeps this history on disk across restarts, and each
         sample carries every sensor reading plus each fan's rpm and duty, so a
-        long temperature chart or a single fan's history needs nothing stored
-        on the Pi.
+        long temperature chart needs nothing stored on this device.
         """
         query = urllib.parse.urlencode({"since": f"{since:.0f}", "points": int(points)})
-        payload = self._get(f"/api/history?{query}")
+        payload = self._read(f"/api/history?{query}")
         samples = payload.get("samples") if isinstance(payload, dict) else None
-        return samples if isinstance(samples, list) else []
+        if not isinstance(samples, list):
+            raise FanctlError("The fan program sent an unexpected answer")
+        return samples
 
-    def set_fan(self, index: int, changes: dict) -> dict:
-        """Change one fan's mode or fixed duty in the fan app.
+    def manual(self, index: int, duty: int, seconds: int):
+        """Run one fan at `duty` percent; its curve resumes after `seconds`."""
+        return self._change(f"/api/fan/{int(index)}/override", {"duty": duty, "seconds": seconds})
 
-        Only the two things the touchscreen offers can be sent: switching
-        between curve and fixed, and the fixed duty. Everything else about a
-        fan (sensors, curve, limits) stays the fan app's business.
+    def end_manual(self, index: int):
+        return self._change(f"/api/fan/{int(index)}/override", {"clear": True})
+
+    def resume_curve(self, index: int):
+        """Version 1 only: return a fan with a fixed speed to its curve."""
+        return self._change(f"/api/fan/{int(index)}", {"mode": "curve"})
+
+    # -- transport --------------------------------------------------------
+
+    def _read(self, path: str):
+        """Version 2 answers readers without a key, so the key stays here.
+
+        Version 1 with a password wants it for every request; it says so once
+        and is then asked with the key.
         """
-        body = clean_fan_patch(changes)
-        if not body:
-            raise ValueError("nothing to change: send mode and/or fixed_duty")
-        return self._get(f"/api/fan/{int(index)}", method="POST", body=body)
-
-    def _get(self, path: str, method: str = "GET", body: dict | None = None):
-        if not self.configured:
-            raise FanctlError("fan controller URL is not configured")
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        request = urllib.request.Request(f"{self.url}{path}", data=data, method=method)
-        request.add_header("Accept", "application/json")
-        if data is not None:
-            # The fan app refuses a state-changing body sent as anything else.
-            request.add_header("Content-Type", "application/json")
-        if self.token:
-            request.add_header("X-Auth-Token", self.token)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise FanctlError(
-                    "fan controller rejected the token (401); set fanctl.token "
-                    "to the value of http.auth_token in its config"
-                ) from exc
-            raise FanctlError(f"fan controller returned HTTP {exc.code}") from exc
-        except urllib.error.URLError as exc:
-            raise FanctlError(
-                f"cannot reach the fan controller at {self.url}: "
-                f"{getattr(exc, 'reason', exc)}"
-            ) from exc
-        except socket.timeout as exc:
-            raise FanctlError(f"fan controller timed out after {self.timeout:g}s") from exc
-        except (ValueError, OSError) as exc:
-            raise FanctlError(f"bad response from the fan controller: {exc}") from exc
+            return self._send(path, with_key=self._key_for_reading)
+        except transport.TransportError as exc:
+            if exc.status != 401 or self._key_for_reading or not self.token:
+                raise FanctlError(self._explain(exc)) from exc
+        try:
+            payload = self._send(path, with_key=True)
+        except transport.TransportError as exc:
+            raise FanctlError(self._explain(exc)) from exc
+        self._key_for_reading = True
         return payload
 
+    def _change(self, path: str, body: dict):
+        try:
+            return self._send(path, with_key=True, method="POST", body=body)
+        except transport.TransportError as exc:
+            raise FanctlError(self._explain(exc)) from exc
 
-def clean_fan_patch(changes) -> dict:
-    """The subset of a fan change rackdash is allowed to forward."""
+    def _send(self, path: str, with_key: bool, method: str = "GET", body: dict | None = None):
+        if not self.configured:
+            raise FanctlError("The address of the fan program is not set")
+        headers = {}
+        if with_key and self.token:
+            # Both versions read the first; the second is what version 1 documents.
+            headers = {"Authorization": f"Bearer {self.token}", "X-Auth-Token": self.token}
+        return transport.request_json(self.url, path, method=method, body=body,
+                                      headers=headers, timeout=self.timeout)
+
+    def _explain(self, exc: transport.TransportError) -> str:
+        if exc.kind == "status":
+            if exc.status == 401:
+                return ("The fan program did not accept the key" if self.token else
+                        "The fan program asks for a key, and none is stored")
+            return f"The fan program answered: {exc}"
+        if exc.kind in ("unreachable", "timeout", "address", "identity"):
+            return f"The fan program cannot be reached: {exc}"
+        return f"Fan program: {exc}"
+
+
+# --------------------------------------------------------------------------
+# changing a fan
+# --------------------------------------------------------------------------
+
+def clean_fan_change(changes) -> dict:
+    """What a request may ask of a fan: a manual speed with an end, or the curve.
+
+    Everything else about a fan (sensors, curve, limits) stays with the fan
+    program.  A manual speed without an end is refused: version 1 left fans at
+    a fixed speed until someone remembered them.
+    """
     if not isinstance(changes, dict):
-        return {}
-    body: dict = {}
-    mode = changes.get("mode")
-    if mode is not None:
-        if mode not in ("curve", "fixed"):
-            raise ValueError("mode must be curve or fixed")
-        body["mode"] = mode
-    duty = changes.get("fixed_duty")
-    if duty is not None:
-        if isinstance(duty, bool) or not isinstance(duty, (int, float)) or duty != duty:
-            raise ValueError("fixed_duty must be a number")
-        body["fixed_duty"] = int(round(max(0.0, min(100.0, float(duty)))))
-    return body
+        raise ValueError("a fan change must be an object")
+    if changes.get("mode") == "curve":
+        return {"mode": "curve"}
+    duty, seconds = changes.get("duty"), changes.get("seconds")
+    if not _is_number(duty):
+        raise ValueError("duty must be a number")
+    if not _is_number(seconds):
+        raise ValueError("a manual speed needs an end: seconds must be a number")
+    if not MANUAL_MIN_SECONDS <= seconds <= MANUAL_MAX_SECONDS:
+        raise ValueError("seconds must be between "
+                         f"{MANUAL_MIN_SECONDS} and {MANUAL_MAX_SECONDS}")
+    return {"duty": int(round(max(0.0, min(100.0, float(duty))))), "seconds": int(seconds)}
 
 
-def bound_fixed_duty(body: dict, fan: dict) -> dict:
-    """Clamp a fixed duty to the fan's min/max duty from the fan app."""
-    if "fixed_duty" not in body:
-        return body
-    number = lambda v, d: v if isinstance(v, (int, float)) and not isinstance(v, bool) else d  # noqa: E731
-    low = number(fan.get("min_duty"), 0)
-    high = max(low, number(fan.get("max_duty"), 100))
-    return dict(body, fixed_duty=int(max(low, min(high, body["fixed_duty"]))))
+def bound_duty(duty: int, fan: dict) -> int:
+    """Keep a manual speed inside the fan's own limits, so that one slip of a
+    finger on the touchscreen cannot stop every fan on the channel."""
+    low = fan.get("min_duty") if _is_number(fan.get("min_duty")) else 0
+    high = fan.get("max_duty") if _is_number(fan.get("max_duty")) else 100
+    return int(max(low, min(max(low, high), duty)))
 
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+
+
+def api_number(state: dict) -> int:
+    """The number of the exchange format. Version 1 did not send one."""
+    if "api" not in state:
+        return 1
+    value = state["api"]
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return KNOWN_API + 1                   # present but unknown: read only
+
+
+# --------------------------------------------------------------------------
+# shaping
+# --------------------------------------------------------------------------
 
 def selected_sensor_ids(state: dict) -> list:
     """The sensors the fan app graphs, in fan order, de-duplicated.
@@ -210,12 +256,21 @@ def shape(state: dict, source: str = "fanctl-selected",
         index = fan.get("index")
         snapshot = live.get(index) or {}
         hardware = device_fans.get(index) or {}
+        two_wire = snapshot.get("two_wire", fan.get("two_wire")) is True
+        connected = bool(snapshot.get("connected", hardware.get("connected")))
+        until = snapshot.get("until")
         fans.append({
             "index": index,
             "name": fan.get("name") or f"Fan {index}",
             "mode": fan.get("mode"),
             "enabled": bool(fan.get("enabled")),
-            "connected": bool(hardware.get("connected")),
+            "connected": connected,
+            "two_wire": two_wire,
+            "state": fan_state(connected, two_wire, snapshot),
+            "missing": [labels.get(sid, sid) for sid in snapshot.get("missing") or []
+                        if isinstance(sid, str)],
+            "manual": bool(snapshot.get("override")),
+            "until": until if _is_number(until) else None,
             "type": hardware.get("type") or "",
             "rpm": snapshot.get("rpm"),
             "duty": snapshot.get("duty"),
@@ -234,15 +289,81 @@ def shape(state: dict, source: str = "fanctl-selected",
             "stop_below": fan.get("stop_below"),
         })
 
+    api = api_number(state)
     return {
+        "api": api,
+        "notice": (f"The fan program uses a newer exchange format ({state['api']}) than this "
+                   "program knows. Values are shown, changes are switched off."
+                   if api > KNOWN_API else None),
         "connected": bool(state.get("connected")),
         "version": state.get("version") or "",
         "error": state.get("error") or state.get("warning") or None,
         "sensors": sensors,
         "fans": fans,
+        "count": count_fans(fans),
+        "alarms": shape_alarms(state),
+        "limits": state.get("limits") if isinstance(state.get("limits"), dict) else {},
         "storage": _shape_storage(state),
         "nics": shape_nics(state),
     }
+
+
+def fan_state(connected: bool, two_wire: bool, live: dict) -> str:
+    """One word for what is known about a fan.
+
+    ``turning``    it reports a speed
+    ``stopped``    the fan program says that it should turn and does not
+    ``two_wire``   it has no speed wire and was marked so in the fan program
+    ``no_signal``  it is powered and reports no speed; the reason is not known
+    ``off``        it is not powered, so 0 rpm is right
+    ``absent``     nothing is connected
+    """
+    if not connected:
+        return "absent"
+    if two_wire:
+        return "two_wire"
+    if live.get("stopped"):
+        return "stopped"
+    if _is_number(live.get("rpm")) and live["rpm"] > 0:
+        return "turning"
+    if _is_number(live.get("duty")) and live["duty"] <= 0:
+        return "off"
+    return "no_signal"
+
+
+def count_fans(fans: list) -> dict:
+    """How many fans are in which state, and the names of the stopped ones."""
+    counts = {word: 0 for word in ("turning", "stopped", "two_wire", "no_signal", "off", "absent")}
+    for fan in fans:
+        counts[fan["state"]] += 1
+    counts["stopped_names"] = [fan["name"] for fan in fans if fan["state"] == "stopped"]
+    return counts
+
+
+def shape_alarms(state: dict) -> list:
+    """The alarms of fan program 2, reduced to the fields the page shows."""
+    alarms = []
+    for item in state.get("alarms") if isinstance(state.get("alarms"), list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        alarms.append({
+            "id": str(item.get("id") or item["text"])[:100],
+            "level": "bad" if item.get("level") == "bad" else "warn",
+            "text": item["text"][:300],
+            "since": item.get("since") if _is_number(item.get("since")) else None,
+            "fan": item.get("fan") if isinstance(item.get("fan"), int) else None,
+        })
+    return alarms
+
+
+def loop_problem(state: dict) -> str | None:
+    """Why the values are old although the fan program answered, if they are."""
+    age = state.get("loop_age")
+    if api_number(state) >= 2 and "loop_age" in state and not _is_number(age):
+        return "The fan program answers, but its fan control does not run"
+    if _is_number(age) and age > LOOP_LIMIT:
+        return f"The fan control has not run for {age:.0f} seconds"
+    return None
 
 
 def shape_nics(state: dict):
@@ -343,5 +464,6 @@ def _shape_storage(state: dict) -> dict:
         "enabled": True,
         "error": storage.get("error"),
         "stale": bool(storage.get("stale")),
+        "age": storage.get("age") if _is_number(storage.get("age")) else None,
         "drives": drives,
     }
