@@ -1,213 +1,441 @@
 #!/usr/bin/env bash
 #
-# Install rackdash on a Raspberry Pi (or any Debian/Ubuntu host).
+# Install or update rackdash on a Raspberry Pi (or any Debian/Ubuntu host).
 #
-#   ./install.sh --pve https://192.168.1.10:8006 \
-#                --token-id 'root@pam!rackdash' --token-secret <uuid> \
-#                --fanctl http://192.168.1.10:8899 --kiosk
+#   sudo ./install.sh --pve https://192.0.2.10:8006 \
+#                     --token-id 'rackdash@pve!dash' \
+#                     --fanctl http://192.0.2.10:8899 --kiosk
 #
-#   --kiosk        also install the full-screen browser service on tty1
-#   --port 8080    listen on a different port
-#   --node pve     pin a node name (default: the first one the API reports)
-#   --homeassistant http://192.168.1.89/home/overview
-#                  add a Home page showing that Home Assistant dashboard
+# The Proxmox key is asked for, or read from --token-file. An update needs no
+# options at all: everything already set is kept, also the port.
+#
+#   --pve URL               address of the Proxmox server
+#   --node NAME             node to show (default: the first one)
+#   --token-id ID           name of the Proxmox key, like rackdash@pve!dash
+#   --token-file FILE       file with the Proxmox key (or - for the input)
+#   --fingerprint SHA256    accept only this certificate of the Proxmox server
+#   --fanctl URL            address of corsair-fanctl
+#   --fan-key-file FILE     file with the key of corsair-fanctl
+#   --homeassistant URL     add a page with this Home Assistant dashboard
+#   --port N                port of the dashboard (default: 8080)
+#   --kiosk                 also start a full-screen browser on this device
+#   --kiosk-user NAME       the user that browser runs as
+#
+#   --trial                 install next to the present version, on port 8081,
+#                           with a copy of its settings and without the screen
+#   --rollback              return to the version that was installed before
 #
 set -euo pipefail
+umask 022
 
-PREFIX=/opt/rackdash
-CONFIG_DIR=/etc/rackdash
-CONFIG=$CONFIG_DIR/config.json
-UNIT=/etc/systemd/system/rackdash.service
-KIOSK_UNIT=/etc/systemd/system/rackdash-kiosk.service
-SERVICE=rackdash
-RUN_USER=rackdash
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_USER=rackdash
 
-PORT=8080
-PVE_HOST=""
-PVE_NODE=""
-TOKEN_ID=""
-TOKEN_SECRET=""
-FANCTL_URL=""
-HA_URL=""
-WITH_KIOSK=0
-KIOSK_USER=""
+# For the tests: install below another folder, with another Python.
+DESTDIR="${DESTDIR:-}"
+PYTHON=/usr/bin/python3
+[[ -z "$DESTDIR" ]] || PYTHON="${RACKDASH_PYTHON:-$PYTHON}"
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m warn\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m warn\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror\033[0m %s\n' "$*" >&2; exit 1; }
+
+# --------------------------------------------------------------------- options
+
+PORT="" PVE_HOST="" PVE_NODE="" TOKEN_ID="" TOKEN_FILE="" FINGERPRINT=""
+FANCTL_URL="" FAN_KEY_FILE="" HA_URL="" KIOSK_USER=""
+WITH_KIOSK=0 TRIAL=0 ROLLBACK=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pve|--pve-host)  PVE_HOST="${2:?--pve needs a URL}"; shift 2 ;;
     --node)            PVE_NODE="${2:?--node needs a name}"; shift 2 ;;
     --token-id)        TOKEN_ID="${2:?--token-id needs a value}"; shift 2 ;;
-    --token-secret)    TOKEN_SECRET="${2:?--token-secret needs a value}"; shift 2 ;;
+    --token-file)      TOKEN_FILE="${2:?--token-file needs a file}"; shift 2 ;;
+    --fingerprint)     FINGERPRINT="${2:?--fingerprint needs a value}"; shift 2 ;;
     --fanctl)          FANCTL_URL="${2:?--fanctl needs a URL}"; shift 2 ;;
+    --fan-key-file)    FAN_KEY_FILE="${2:?--fan-key-file needs a file}"; shift 2 ;;
     --homeassistant)   HA_URL="${2:?--homeassistant needs a URL}"; shift 2 ;;
     --port)            PORT="${2:?--port needs a value}"; shift 2 ;;
     --kiosk)           WITH_KIOSK=1; shift ;;
     --kiosk-user)      KIOSK_USER="${2:?--kiosk-user needs a name}"; WITH_KIOSK=1; shift 2 ;;
-    -h|--help)         sed -n '2,13p' "$0"; exit 0 ;;
+    --trial)           TRIAL=1; shift ;;
+    --rollback)        ROLLBACK=1; shift ;;
+    --token-secret*)
+      die "a key on the command line can be seen by every user of this device.
+      Leave --token-secret out: the installer asks for the key, or reads it
+      from --token-file. A key that was used this way should be replaced." ;;
+    -h|--help)         sed -n '2,29p' "$0"; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
 done
 
-[[ $EUID -eq 0 ]] || die "run as root (sudo ./install.sh ...)"
+[[ $EUID -eq 0 || -n "$DESTDIR" ]] || die "run as root (sudo ./install.sh ...)"
+[[ -z "$PORT" || "$PORT" =~ ^[0-9]{1,5}$ ]] || die "--port needs a number"
+[[ $TRIAL -eq 0 || $WITH_KIOSK -eq 0 ]] || die "a trial does not touch the screen; leave --kiosk out"
 
-# ---------------------------------------------------------------- prerequisites
+SERVICE=rackdash
+[[ $TRIAL -eq 0 ]] || SERVICE=rackdash-trial
+PREFIX=/opt/$SERVICE
+CONFIG_DIR=/etc/$SERVICE
+CONFIG=$CONFIG_DIR/config.json
+COMMAND=$DESTDIR/usr/local/bin/$SERVICE
+UNITS=$DESTDIR/etc/systemd/system
+KIOSK=rackdash-kiosk
+HOME_DIR=$DESTDIR$PREFIX                 # program files
+CURRENT=$HOME_DIR/current                # -> releases/<version> or v1
+PREVIOUS=$HOME_DIR/previous              # -> what --rollback returns to
 
-command -v python3 >/dev/null || die "python3 is required (apt install python3)"
-python3 - <<'PY' || die "python 3.11 or newer is required"
-import sys
-sys.exit(0 if sys.version_info >= (3, 11) else 1)
-PY
-info "python: $(python3 --version)"
+# --------------------------------------------------------------------- helpers
+
+# The settings folder belongs to the service. Root therefore never reads,
+# copies or changes anything in it by name, but acts as that user.
+as_service() {
+  if [[ -z "$DESTDIR" ]]; then runuser -u "$RUN_USER" -- "$@"; else "$@"; fi
+}
+as_kiosk_user() {
+  if [[ -z "$DESTDIR" ]]; then runuser -u "$KIOSK_USER" -- "$@"; else "$@"; fi
+}
+
+# The new program, started from its own folder with a given settings file.
+program() { "$PYTHON" -I "$RELEASE/bin/rackdash" --config "$DESTDIR$CONFIG" "$@"; }
+program_as_service() {
+  as_service "$PYTHON" -I "$RELEASE/bin/rackdash" --config "$DESTDIR$CONFIG" "$@"
+}
+
+# Copy the settings out of, and back into, the folder of the service.
+save_config() {                          # save_config <file of root>
+  as_service test -f "$DESTDIR$CONFIG" || return 0
+  (umask 077; as_service cat "$DESTDIR$CONFIG" > "$1")
+}
+restore_config() {                       # restore_config <file of root>
+  [[ -f "$1" ]] || return 0
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  as_service sh -c 'umask 077; cat > "$1.restored" && mv -f "$1.restored" "$1"' \
+    sh "$DESTDIR$CONFIG" < "$1"
+}
+
+name_of() { if [[ -L "$1" ]]; then basename "$(readlink "$1")"; fi; }
+path_of() {                              # the folder of an installed version
+  if [[ "$1" == v1 ]]; then echo "$HOME_DIR/v1"; else echo "$HOME_DIR/releases/$1"; fi
+}
+link_to() {                              # link_to <link> <version>
+  if [[ "$2" == v1 ]]; then ln -sfn v1 "$1"; else ln -sfn "releases/$2" "$1"; fi
+}
+
+works() {                                # works <version>: does it run properly?
+  if [[ "$1" == v1 ]]; then              # version 1 cannot be asked
+    sleep "${RACKDASH_V1_WAIT:-4}"; systemctl is-active --quiet "$SERVICE"; return
+  fi
+  local expected
+  expected="$("$PYTHON" -I "$(path_of "$1")/bin/rackdash" --version)" || return 1
+  as_service "$PYTHON" -I "$(path_of "$1")/bin/rackdash" --config "$DESTDIR$CONFIG" \
+    health --wait "${RACKDASH_HEALTH_WAIT:-45}" --expect "${expected##* }"
+}
+
+start_version() {                        # start_version <version>
+  link_to "$CURRENT" "$1"
+  install -m 0644 "$(path_of "$1")/units/$SERVICE.service" "$UNITS/$SERVICE.service"
+  if [[ "$1" == v1 ]]; then
+    rm -f "${COMMAND:?}"
+  else
+    install -d -m 0755 "$(dirname "$COMMAND")"
+    printf '#!/bin/sh\nexec %s/current/bin/rackdash --config %s "$@"\n' "$PREFIX" "$CONFIG" \
+      > "$COMMAND"
+    chmod 0755 "$COMMAND"
+  fi
+  systemctl daemon-reload
+  systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$SERVICE" || true   # `works` decides whether it did
+}
+
+start_kiosk() {                          # start_kiosk <version>
+  local unit
+  unit="$(path_of "$1")/units/$KIOSK.service"
+  if [[ -f "$unit" ]]; then
+    install -m 0644 "$unit" "$UNITS/$KIOSK.service"
+    systemctl daemon-reload
+    systemctl enable "$KIOSK" >/dev/null 2>&1 || true
+    systemctl restart "$KIOSK" || warn "the screen did not start; see: journalctl -u $KIOSK"
+  elif [[ -f "$UNITS/$KIOSK.service" ]]; then
+    systemctl disable --now "$KIOSK" >/dev/null 2>&1 || true
+    rm -f "${UNITS:?}/${KIOSK:?}.service"
+    systemctl daemon-reload
+  fi
+}
+
+show_log() { journalctl -u "$SERVICE" -n 25 --no-pager >&2 || true; }
+
+# -------------------------------------------------------------------- rollback
+
+if [[ $ROLLBACK -eq 1 ]]; then
+  FROM="$(name_of "$CURRENT")"
+  TO="$(name_of "$PREVIOUS")"
+  [[ -n "$FROM" && -n "$TO" && -d "$(path_of "$TO")" ]] \
+    || die "there is no earlier version to return to"
+  info "returning from $FROM to $TO"
+  # The two generations have different settings files; each keeps its own.
+  if [[ "$FROM" == v1 || "$TO" == v1 ]]; then
+    save_config "$(path_of "$FROM")/config.json"
+    restore_config "$(path_of "$TO")/config.json"
+  fi
+  start_version "$TO"
+  link_to "$PREVIOUS" "$FROM"
+  if ! works "$TO"; then
+    show_log
+    die "version $TO does not run properly. Run --rollback again to return to $FROM."
+  fi
+  [[ $TRIAL -eq 1 ]] || start_kiosk "$TO"
+  info "version $TO is running. --rollback again returns to $FROM."
+  exit 0
+fi
+
+# --------------------------------------------------------------- prerequisites
+
+command -v "$PYTHON" >/dev/null || die "python3 is required (apt install python3)"
+"$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+  || die "python 3.11 or newer is required"
 command -v systemctl >/dev/null || die "systemd is required"
 
-# ------------------------------------------------------------------- service user
+VERSION="$("$PYTHON" -I "$SOURCE_DIR/bin/rackdash" --version)" || die "the program does not start"
+VERSION="${VERSION##* }"
+info "rackdash $VERSION, $("$PYTHON" --version)"
 
-if ! id -u "$RUN_USER" >/dev/null 2>&1; then
+if [[ -z "$DESTDIR" ]] && ! id -u "$RUN_USER" >/dev/null 2>&1; then
   info "creating the $RUN_USER system user"
   useradd --system --no-create-home --shell /usr/sbin/nologin "$RUN_USER"
 fi
-
-# vcgencmd is how the GPU load figure is read on a Pi, and it needs the video
-# group. Harmless everywhere else; the reader just reports no GPU source.
-if getent group video >/dev/null 2>&1; then
+# vcgencmd is how the GPU figure is read on a Pi, and it needs the video group.
+# Harmless everywhere else; the reader just reports no GPU source.
+if [[ -z "$DESTDIR" ]] && getent group video >/dev/null 2>&1; then
   usermod -aG video "$RUN_USER" 2>/dev/null || warn "could not add $RUN_USER to the video group"
 fi
 
-# ------------------------------------------------------------------------ files
+# --------------------------------------------------------------------- program
 
-info "installing to $PREFIX"
-install -d -m 0755 "$PREFIX"
-rm -rf "$PREFIX/rackdash" "$PREFIX/web" "$PREFIX/tools"
-cp -r "$SOURCE_DIR/rackdash" "$SOURCE_DIR/web" "$SOURCE_DIR/tools" "$PREFIX/"
-cp "$SOURCE_DIR/README.md" "$PREFIX/" 2>/dev/null || true
-find "$PREFIX" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+# Every version has its own folder, so the running one stays complete until the
+# new one has proved that it works.
+install -d -m 0755 "$HOME_DIR" "$HOME_DIR/releases" "$UNITS"
+NAME=$VERSION
+for ((n = 2; ; n++)); do                 # the same version again, for example a fix
+  [[ -e "$HOME_DIR/releases/$NAME" ]] || break
+  NAME=$VERSION-$n
+done
+RELEASE=$HOME_DIR/releases/$NAME
+KEPT="$(mktemp -d)"                      # of root: the settings before the update
+DONE=0
+# shellcheck disable=SC2317,SC2329 # called by the trap
+clean_up() {
+  rm -rf "${KEPT:?}"
+  [[ $DONE -eq 1 ]] || rm -rf "${RELEASE:?}"
+}
+trap clean_up EXIT
 
-install -d -m 0750 -o "$RUN_USER" -g "$RUN_USER" "$CONFIG_DIR"
+info "installing to $PREFIX/releases/$NAME"
+install -d -m 0755 "$RELEASE" "$RELEASE/units"
+cp -R "$SOURCE_DIR/bin" "$SOURCE_DIR/rackdash" "$SOURCE_DIR/web" "$RELEASE/"
+cp "$SOURCE_DIR/README.md" "$SOURCE_DIR/LICENSE" "$RELEASE/"
+find "$RELEASE" -name '*.pyc' -type f -delete
+find "$RELEASE" -name __pycache__ -type d -empty -delete
+chmod -R u=rwX,go=rX "$RELEASE"
 
-# ----------------------------------------------------------------------- config
-#
-# The token is written here and nowhere else: it is deliberately not settable
-# through the web UI, so anything that reaches the dashboard port cannot point
-# the daemon at another server or read the secret back.
+# -------------------------------------------------------------------- settings
 
-info "writing $CONFIG"
-PYTHONPATH="$PREFIX" python3 - "$CONFIG" <<PY
-import sys
-sys.path.insert(0, "$PREFIX")
-from rackdash import config as c
-
-path = sys.argv[1]
-try:
-    cfg = c.load(path)
-except RuntimeError:
-    cfg = c.default_config()
-
-for key, value in (("host", "$PVE_HOST"), ("node", "$PVE_NODE"),
-                   ("token_id", "$TOKEN_ID"), ("token_secret", "$TOKEN_SECRET")):
-    if value:
-        cfg["proxmox"][key] = value
-if "$FANCTL_URL":
-    cfg["fanctl"]["url"] = "$FANCTL_URL"
-if "$HA_URL":
-    cfg = c.normalize(dict(cfg, homeassistant={"url": "$HA_URL"}))
-cfg["http"]["port"] = int("$PORT")
-c.save(path, cfg)
-print("  proxmox:", cfg["proxmox"]["host"] or "(not set)")
-print("  fanctl: ", cfg["fanctl"]["url"] or "(not set)")
-print("  home assistant:", cfg["homeassistant"]["url"] or "(not set)")
-PY
-
-chown "$RUN_USER:$RUN_USER" "$CONFIG"
-chmod 0600 "$CONFIG"
-
-# ---------------------------------------------------------------------- service
-
-info "installing the systemd unit"
-install -m 0644 "$SOURCE_DIR/systemd/rackdash.service" "$UNIT"
-systemctl daemon-reload
-systemctl enable "$SERVICE" >/dev/null
-systemctl restart "$SERVICE"
-sleep 2
-
-if ! systemctl is-active --quiet "$SERVICE"; then
-  warn "the service did not start; recent log:"
-  journalctl -u "$SERVICE" -n 25 --no-pager || true
-  exit 1
+if [[ ! -d "$DESTDIR$CONFIG_DIR" ]]; then
+  if [[ -z "$DESTDIR" ]]; then
+    install -d -m 0750 -o "$RUN_USER" -g "$RUN_USER" "$CONFIG_DIR"
+  else
+    install -d -m 0750 "$DESTDIR$CONFIG_DIR"
+  fi
 fi
-info "service is running"
 
-# ------------------------------------------------------------------------ kiosk
+if [[ $TRIAL -eq 1 ]] && ! as_service test -e "$DESTDIR$CONFIG"; then
+  as_service test -f "$DESTDIR/etc/rackdash/config.json" \
+    || die "nothing is installed yet that could be tried next to; install without --trial"
+  info "copying the present settings for the trial"
+  for file in config.json access.json; do
+    if as_service test -f "$DESTDIR/etc/rackdash/$file"; then
+      # shellcheck disable=SC2016 # expanded by the inner shell
+      as_service sh -c 'umask 077; cat "$1" > "$2"' \
+        sh "$DESTDIR/etc/rackdash/$file" "$DESTDIR$CONFIG_DIR/$file"
+    fi
+  done
+  # The key of the screen opens the installed version only.
+  program_as_service key --revoke-kiosk >/dev/null
+  PORT=${PORT:-8081}
+fi
 
+# What was running until now.
+OLD="$(name_of "$CURRENT")"
+if [[ ( -z "$OLD" || "$OLD" == v1 ) && $TRIAL -eq 0 && -f "$UNITS/$SERVICE.service" ]]; then
+  OLD=v1
+  info "keeping version 1 for --rollback"
+  install -d -m 0755 "$HOME_DIR/v1" "$HOME_DIR/v1/units"
+  for unit in "$SERVICE" "$KIOSK"; do
+    [[ ! -f "$UNITS/$unit.service" ]] \
+      || install -m 0644 "$UNITS/$unit.service" "$HOME_DIR/v1/units/$unit.service"
+  done
+  save_config "$HOME_DIR/v1/config.json"
+fi
+save_config "$KEPT/before.json"
+
+ask_for_key() {                          # ask_for_key <question>; the answer is in KEY
+  KEY=""
+  [[ -t 0 ]] || return 1
+  read -rs -p "$1: " KEY; echo
+  [[ -n "$KEY" ]]
+}
+
+ARGS=() TOKEN="" FAN_KEY="" KEY=""
+[[ -z "$PVE_HOST" ]]   || ARGS+=(--pve "$PVE_HOST")
+[[ -z "$PVE_NODE" ]]   || ARGS+=(--node "$PVE_NODE")
+[[ -z "$TOKEN_ID" ]]   || ARGS+=(--token-id "$TOKEN_ID")
+[[ -z "$FANCTL_URL" ]] || ARGS+=(--fanctl "$FANCTL_URL")
+[[ -z "$HA_URL" ]]     || ARGS+=(--homeassistant "$HA_URL")
+[[ -z "$PORT" ]]       || ARGS+=(--http-port "$PORT")
+
+if [[ -n "$TOKEN_FILE" ]]; then
+  if [[ "$TOKEN_FILE" == - ]]; then IFS= read -r TOKEN || true; else TOKEN="$(cat "$TOKEN_FILE")"; fi
+  [[ -n "$TOKEN" ]] || die "$TOKEN_FILE holds no key"
+elif [[ -n "$TOKEN_ID" ]]; then
+  ask_for_key "Key of $TOKEN_ID (not shown)" \
+    || die "the Proxmox key is missing: run this in a terminal or use --token-file"
+  TOKEN=$KEY
+fi
+[[ -z "$FAN_KEY_FILE" ]] || FAN_KEY="$(cat "$FAN_KEY_FILE")"
+[[ -z "$TOKEN" ]]   || ARGS+=(--token-file -)
+[[ -z "$FAN_KEY" ]] || ARGS+=(--fan-key-file -)
+
+info "settings in $CONFIG"
+# printf is part of the shell, so the keys are never in the list of processes.
+printf '%s\n' ${TOKEN:+"$TOKEN"} ${FAN_KEY:+"$FAN_KEY"} \
+  | program_as_service configure ${ARGS[@]+"${ARGS[@]}"} || die "the settings were not accepted"
+unset TOKEN FAN_KEY KEY
+PORT="$(program_as_service ask port)"
+
+# The certificate of the Proxmox server. From now on the key is sent only to a
+# server that shows this one.
+STATUS=0
+if [[ -n "$FINGERPRINT" ]]; then
+  program_as_service pin --renew --fingerprint "$FINGERPRINT" || STATUS=2
+elif [[ "$(program_as_service ask needs-pin)" == 1 ]]; then
+  info "the certificate of the Proxmox server"
+  if [[ -t 0 ]]; then
+    program_as_service pin --renew || STATUS=$?
+  else
+    program_as_service pin --renew --yes || STATUS=$?
+  fi
+fi
+if [[ $STATUS -eq 2 ]]; then
+  restore_config "$KEPT/before.json"
+  die "the certificate was not confirmed; the installed version was not changed"
+elif [[ $STATUS -ne 0 ]]; then
+  warn "the server does not answer now. Later, run: sudo $SERVICE pin --renew"
+fi
+
+# ----------------------------------------------------------------------- units
+
+fill_in() {                              # fill_in <template> <unit>
+  sed -e "s|__PREFIX__|$PREFIX|g" -e "s|__CONFIG__|$CONFIG|g" \
+      -e "s|__CONFIG_DIR__|$CONFIG_DIR|g" -e "s|__SERVICE__|$SERVICE|g" \
+      -e "s|__KIOSK_USER__|$KIOSK_USER|g" -e "s|__KIOSK_UID__|${KIOSK_UID:-}|g" \
+      -e "s|__KIOSK_HOME__|${KIOSK_HOME:-}|g" -e "s|__BROWSER__|${BROWSER:-}|g" \
+      -e "s|__PORT__|$PORT|g" "$SOURCE_DIR/systemd/$1" > "$RELEASE/units/$2"
+  chmod 0644 "$RELEASE/units/$2"
+}
+fill_in rackdash.service "$SERVICE.service"
+
+# An installed screen is updated without being asked for.
+if [[ $TRIAL -eq 0 && -f "$UNITS/$KIOSK.service" ]]; then
+  WITH_KIOSK=1
+  [[ -n "$KIOSK_USER" ]] || KIOSK_USER="$(sed -n 's/^User=//p' "$UNITS/$KIOSK.service")"
+fi
 if [[ $WITH_KIOSK -eq 1 ]]; then
   if [[ -z "$KIOSK_USER" ]]; then
     # The console user owns the screen; prefer the classic Pi account, else the
-    # first ordinary login account on the box.
-    for candidate in pi "$(logname 2>/dev/null || true)" \
-                     "$(getent passwd 1000 | cut -d: -f1)"; do
-      if [[ -n "$candidate" ]] && id -u "$candidate" >/dev/null 2>&1; then
+    # first ordinary login account on the device.
+    for candidate in pi "${SUDO_USER:-}" "$(getent passwd 1000 | cut -d: -f1)"; do
+      if [[ -n "$candidate" && "$candidate" != root ]] && getent passwd "$candidate" >/dev/null; then
         KIOSK_USER="$candidate"; break
       fi
     done
   fi
   [[ -n "$KIOSK_USER" ]] || die "could not work out the desktop user; pass --kiosk-user"
-
-  BROWSER=""
-  for candidate in chromium-browser chromium; do
-    if command -v "$candidate" >/dev/null; then BROWSER="$(command -v "$candidate")"; break; fi
-  done
-
+  KIOSK_UID="$(getent passwd "$KIOSK_USER" | cut -d: -f3)" || die "there is no user $KIOSK_USER"
+  KIOSK_HOME="$(getent passwd "$KIOSK_USER" | cut -d: -f6)"
+  BROWSER="$(command -v chromium-browser || command -v chromium || true)"
   if ! command -v cage >/dev/null || [[ -z "$BROWSER" ]]; then
-    warn "kiosk needs 'cage' and 'chromium'. Install them and re-run:"
-    warn "  apt install -y cage chromium-browser"
+    warn "the screen needs 'cage' and 'chromium'. Install them and run this again:"
+    warn "  sudo apt install -y cage chromium-browser"
+    WITH_KIOSK=0
   else
-    info "installing the kiosk service for user $KIOSK_USER"
-    KIOSK_UID="$(id -u "$KIOSK_USER")"
-    sed -e "s|__KIOSK_USER__|$KIOSK_USER|g" \
-        -e "s|__KIOSK_UID__|$KIOSK_UID|g" \
-        -e "s|__BROWSER__|$BROWSER|g" \
-        -e "s|__PORT__|$PORT|g" \
-        "$SOURCE_DIR/systemd/rackdash-kiosk.service" > "$KIOSK_UNIT"
-    chmod 0644 "$KIOSK_UNIT"
-    systemctl daemon-reload
-    systemctl enable rackdash-kiosk >/dev/null
-    systemctl restart rackdash-kiosk || warn "kiosk did not start; see journalctl -u rackdash-kiosk"
-    info "kiosk enabled on tty1"
+    fill_in rackdash-kiosk.service "$KIOSK.service"
   fi
 fi
 
-# ------------------------------------------------------------------------- done
+# ---------------------------------------------------------------------- switch
 
-ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
-[[ -n "$ADDR" ]] || ADDR=127.0.0.1
-echo
-echo "  Screen:  http://127.0.0.1:${PORT}/   (on this Pi)"
-echo "  Config:  $CONFIG"
-echo "  Logs:    journalctl -u $SERVICE -f"
-echo "  Check:   sudo -u $RUN_USER python3 -m rackdash --config $CONFIG --check"
-echo
-# Ask the saved config, not the flags: re-running the installer to pick up new
-# code passes no flags, and warning "no token configured" at someone whose
-# token is sitting in the config file is simply wrong.
-HAVE_TOKEN=$(python3 -c '
-import json, sys
-try:
-    pve = (json.load(open(sys.argv[1])) or {}).get("proxmox") or {}
-    print(1 if pve.get("host") and pve.get("token_secret") else 0)
-except Exception:
-    print(0)
-' "$CONFIG" 2>/dev/null || echo 0)
+STATUS=0
+program_as_service --check || STATUS=$?
+if [[ $STATUS -ge 2 ]]; then
+  restore_config "$KEPT/before.json"
+  die "the new version cannot use the settings; the installed version was not changed"
+elif [[ $STATUS -ne 0 ]]; then
+  warn "not every source answered. The installation goes on; the screen shows which."
+fi
 
-if [[ "$HAVE_TOKEN" != "1" ]]; then
-  warn "No Proxmox token configured yet. On the Proxmox host run:"
-  echo "    pveum user token add root@pam rackdash --privsep 0"
-  echo "  then re-run this installer with --pve/--token-id/--token-secret."
-else
-  echo "  The dashboard binds 127.0.0.1 by default. To view it from another"
-  echo "  machine, set http.bind to 0.0.0.0 in the config and restart."
-  echo "  This Pi is ${ADDR}."
+info "starting version $NAME"
+start_version "$NAME"
+if ! works "$NAME"; then
+  show_log
+  warn "version $NAME does not run properly"
+  if [[ -n "$OLD" ]]; then
+    restore_config "$KEPT/before.json"
+    start_version "$OLD"
+    works "$OLD" || die "and version $OLD does not start again either; see: journalctl -u $SERVICE"
+    die "version $OLD is running again"
+  fi
+  systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+  rm -f "${UNITS:?}/${SERVICE:?}.service" "${COMMAND:?}" "${CURRENT:?}"
+  systemctl daemon-reload
+  die "the installation was undone; the settings were kept in $CONFIG"
+fi
+DONE=1
+[[ -z "$OLD" ]] || link_to "$PREVIOUS" "$OLD"
+
+# Keep this version and the one before.
+for folder in "$HOME_DIR"/releases/*/; do
+  folder="$(basename "$folder")"
+  [[ "$folder" == "$NAME" || "$folder" == "$(name_of "$PREVIOUS")" ]] \
+    || rm -rf "${HOME_DIR:?}/releases/${folder:?}"
+done
+
+# ---------------------------------------------------------------------- screen
+
+if [[ $WITH_KIOSK -eq 1 ]]; then
+  info "the screen of user $KIOSK_USER gets its own key"
+  # In a home folder everything is done as its user, never as root.
+  as_kiosk_user mkdir -p "$DESTDIR$KIOSK_HOME/.config/rackdash-kiosk"
+  program key --kiosk "$DESTDIR$KIOSK_HOME/.config/rackdash-kiosk/screen.key" \
+    --user "$KIOSK_USER" >/dev/null || die "the key of the screen could not be made"
+  start_kiosk "$NAME"
+fi
+
+# ------------------------------------------------------------------------ done
+
+echo
+echo "  Page:      http://127.0.0.1:${PORT}/   (on this device)"
+echo "  Settings:  $CONFIG"
+echo "  Log:       journalctl -u $SERVICE -f"
+echo "  Check:     sudo $SERVICE --check"
+[[ -z "$OLD" ]] || echo "  Go back:   sudo ./install.sh $([[ $TRIAL -eq 0 ]] || echo '--trial ')--rollback"
+echo
+if [[ "$(program_as_service ask has-token)" != 1 ]]; then
+  warn "No Proxmox key is set yet. The README shows how to make a read-only one;"
+  warn "then run this again with --pve and --token-id."
+fi
+if [[ "$(program_as_service ask has-key)" != 1 ]]; then
+  echo "  To change something from another device, make a key for it:"
+  echo "    sudo $SERVICE key --new"
+  echo
 fi
