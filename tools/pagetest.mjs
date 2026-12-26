@@ -213,6 +213,31 @@ async function main() {
   check('it stays unlocked when the page is loaded again',
     await screen.run('T.app.poll().then(() => T.state.snapshot.access.locked)'), false);
 
+  console.log('before a key for other devices exists');
+  const file = join(directory, 'access.json'), complete = readFileSync(file, 'utf8'), { key_hash: _, ...reduced } = JSON.parse(complete);
+  writeFileSync(file, JSON.stringify(reduced));
+  // The session is gone, and this page was opened with the key of the screen.
+  await screen.call('Page.navigate', { url: 'about:blank' });
+  await screen.call('Page.navigate', { url: `${BASE}/?kiosk=1#k=${SCREEN_KEY}` });
+  await screen.ready();
+  await screen.run("fetch('/api/lock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })");
+  await screen.run("T.app.patchUi({ accent: '#00cc50' })");
+  check('the screen unlocks itself again', Boolean(await until(async () => (await ui()).accent === '#00cc50')));
+  check('without a message', await screen.run("document.querySelectorAll('dialog').length"), 0);
+  // Any other browser is refused, and does not go on showing what was not saved.
+  await screen.call('Page.navigate', { url: `${BASE}/?kiosk=1` });
+  await screen.ready();
+  await screen.run("fetch('/api/lock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })");
+  await screen.run("T.app.go('settings', { tab: 'theme' }); T.app.patchUi({ accent: '#ff1f1f' })");
+  check('a screen without its key is told how to get one', await screen.has('.dlg .cmd', 'rackdash key --new'));
+  check('and shows what is really stored', [await screen.run('T.state.config.ui.accent'), await screen.run("document.documentElement.style.getPropertyValue('--acc')")], ['#00cc50', '#00cc50']);
+  await screen.click('.dlg .go');
+  writeFileSync(file, complete);
+  await screen.call('Page.navigate', { url: 'about:blank' });
+  await screen.call('Page.navigate', { url: `${BASE}/?kiosk=1#k=${SCREEN_KEY}` });
+  await screen.ready();
+  await until(() => screen.run('T.app.poll().then(() => !T.state.snapshot.access.locked)'));
+
   console.log('every page at 1280 x 400, in black and in white');
   check('without an address there is no Home page', await screen.run("[...document.querySelectorAll('.rail button')].filter((b) => !b.hidden).length"), 6);
   await send(`${BASE}/api/config`, 'PUT', { homeassistant: { url: `http://127.0.0.1:${FAN}/api/state` } }, KEY);

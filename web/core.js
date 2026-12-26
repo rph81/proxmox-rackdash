@@ -44,7 +44,7 @@ async function useScreenKey() {
 }
 
 async function unlockScreen() {
-  if (!kiosk) {
+  if (!screenKey) {                                         // like any other browser
     if ((state.snapshot?.access || {}).key_exists === false) return false;
     return undefined;
   }
@@ -60,6 +60,7 @@ export const link = server({
   onaccess: (open) => { if (state.snapshot?.access) state.snapshot.access.locked = !open; },
   elsewhere: () => encryptedAddress(state.snapshot?.access),
   own: unlockScreen,
+  ownKey: () => Boolean(screenKey),
 });
 /** The screen unlocks itself as soon as its program answers. A refusal is final. */
 export async function firstUnlock() {
@@ -95,14 +96,19 @@ async function saveNow(patch) {
     applyLook(); app.render();
     return state.config;
   } catch (error) {
-    if (error.status === 403) await noKey(error.message);
+    // Back to what is really stored. The number of the settings has not
+    // changed, so the regular reading would not notice the difference.
+    const stored = await link.get('/api/config').catch(() => null);
+    if (stored) { state.config = stored; applyLook(); }
+    if (error.status === 403) noKey(error.message);
     else toast(`Not saved. ${error.message.replace(/^Not saved: /, '')}`, true);
-    app.poll();                                    // back to what is really stored
+    app.render(); app.poll();
     throw error;
   } finally { state.saving--; state.savedAt = Date.now(); }
 }
 
 function noKey(text) {
+  if (document.querySelector('dialog')) return undefined;
   const at = text.lastIndexOf(': ');
   return message('This change needs a key', at > 0 ? `${text.slice(0, at)}:` : text, at > 0 ? text.slice(at + 2) : '');
 }

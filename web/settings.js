@@ -162,7 +162,7 @@ export function settings(sub) {
   function draw() { live = null; node.replaceChildren(tabs.node, ...BUILD[tab]()); known = stored(); }
   draw();
   return { node, remove() { live = null; }, update() {
-    if (stored() !== known && !document.querySelector('dialog')) draw();      // changed on another device
+    if (stored() !== known && !document.querySelector('main dialog')) draw();      // changed on another device
     else if (live) live();
   } };
 }
