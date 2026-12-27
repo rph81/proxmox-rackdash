@@ -1,25 +1,32 @@
 [Unit]
 Description=rackdash - Proxmox dashboard service
-Documentation=file:/opt/rackdash/README.md
-# The dashboard only reads a remote API, so it is fine for it to start before
-# the network is up: polls fail and retry, and the screen says so.
+Documentation=https://github.com/rph81/proxmox-rackdash
+# The dashboard only reads other machines, so it may start before the network
+# is up: the questions fail, are repeated, and the screen says so.
 After=network.target
 
 # A rack display should never sit in a failed state waiting for a human.
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-WorkingDirectory=/opt/rackdash
-ExecStart=/usr/bin/python3 -m rackdash --config /etc/rackdash/config.json
-Restart=on-failure
+# The program reports when it is ready and then regularly that it still works.
+# When the reports stop, for example because a reader hangs, it is restarted.
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+Restart=always
 RestartSec=5
+TimeoutStartSec=90
+TimeoutStopSec=15
 
-# This process talks to an HTTP API and serves a local page. It needs no root,
-# no devices and no write access outside its own config, so it gets none.
+ExecStart=__PREFIX__/current/bin/rackdash --config __CONFIG__
+
+# This process talks to two HTTP servers and serves a local page. It needs no
+# root, no devices and no write access outside its own folders.
 User=rackdash
 Group=rackdash
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 PrivateTmp=yes
 # No device restriction here, and it took three attempts to land on that.
 # PrivateDevices=yes hides /dev/vcio, which vcgencmd needs to read the V3D
@@ -44,9 +51,11 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 LockPersonality=yes
 UMask=0077
-# The config holds the Proxmox API token and is rewritten from the Settings
-# page, so this one directory is writable and nothing else is.
-ReadWritePaths=/etc/rackdash
+# The settings, which hold the Proxmox key and are changed from the page, and
+# the list of unlocked devices. Nothing else can be written.
+ReadWritePaths=__CONFIG_DIR__
+StateDirectory=__SERVICE__
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

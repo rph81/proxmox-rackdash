@@ -1,12 +1,14 @@
 [Unit]
 Description=rackdash - full-screen kiosk browser
-Documentation=file:/opt/rackdash/README.md
+Documentation=https://github.com/rph81/proxmox-rackdash
 After=rackdash.service systemd-user-sessions.service
 Wants=rackdash.service
 # The kiosk owns tty1, so the login prompt has to give it up. Without this the
 # two fight over the console and the screen flickers between them.
 After=getty@tty1.service
 Conflicts=getty@tty1.service
+
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -20,12 +22,13 @@ TTYReset=yes
 TTYVHangup=yes
 
 Environment=XDG_RUNTIME_DIR=/run/user/__KIOSK_UID__
-Environment=HOME=/home/__KIOSK_USER__
-# Chromium's first paint can beat the daemon's first successful poll; the page
-# handles that itself by showing "connecting", so there is nothing to wait for.
-ExecStart=/usr/bin/cage -d -- __BROWSER__ \
+Environment=HOME=__KIOSK_HOME__
+# The launcher waits until the dashboard answers and then starts the browser.
+# It also hands the page the key of this screen, from a file that only this
+# user can read, so the key is neither here nor in the process list.
+ExecStart=/usr/bin/cage -d -- __PREFIX__/current/bin/rackdash-kiosk \
+    --key __KIOSK_HOME__/.config/rackdash-kiosk/screen.key --port __PORT__ -- __BROWSER__ \
     --kiosk \
-    --app=http://127.0.0.1:__PORT__/?kiosk=1 \
     --ozone-platform=wayland \
     --start-fullscreen \
     --noerrdialogs \
@@ -37,7 +40,7 @@ ExecStart=/usr/bin/cage -d -- __BROWSER__ \
     --check-for-update-interval=31536000 \
     --touch-events=enabled \
     --password-store=basic \
-    --user-data-dir=/home/__KIOSK_USER__/.config/rackdash-kiosk
+    --user-data-dir=__KIOSK_HOME__/.config/rackdash-kiosk
 
 Restart=always
 RestartSec=3

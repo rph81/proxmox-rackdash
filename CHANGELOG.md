@@ -3,6 +3,74 @@
 All notable changes to this project are documented here.
 This project follows [semantic versioning](https://semver.org/).
 
+## [2.0.0]
+
+A new back end and a new interface. What the pages show can now be relied on.
+
+### Changed: please read before updating
+- **Changes need a key.** `sudo rackdash key --new` makes one for phones and
+  computers. A touchscreen installed by the installer gets its own during the
+  update and needs no typing. Reading is as open as before.
+- **Changes from another device use a second, encrypted address**,
+  `https://<your-pi>:8443/`. The key is not accepted at the plain one, which stays for
+  viewing. Each browser warns once about the certificate.
+- **The key of the fan program travels encrypted**, and only to the server whose
+  certificate you confirmed: `rackdash pin --fan --renew`.
+- **The certificate of the Proxmox server is checked** before the key is sent, on
+  every connection. The installer shows its fingerprint once and stores it.
+- **The installer takes no key on its command line.** It asks for it, or reads
+  `--token-file`. `--token-secret` is refused.
+- **A manual fan speed always has an end**: 30 minutes, 1 hour or 4 hours. It needs
+  corsair-fanctl 2; with version 1 it is not offered.
+- **An address of the Proxmox server without encryption is refused**, unless it is
+  on the same device.
+
+### Added
+- Each source is asked on its own, with its own age and error. One that fails or
+  hangs no longer holds up the others, and old values are shown with their age.
+- An overall status and one list of current faults, from the sources and from the
+  alarms of the fan program.
+- A stopped fan is named in red. A two-wire fan is shown as such. Neither a two-wire
+  fan nor one without a speed signal is counted as turning.
+- Versioned installation: the new version is checked before and after the switch,
+  and the version before returns by itself if it does not work. `--rollback` returns
+  with one command, `--version-1` returns to version 1, however many updates
+  follow. `--trial` runs a version next to the installed one.
+- A touchscreen whose browser is started by the desktop gets its own key as well.
+- systemd restarts the program when it hangs, not only when it ends.
+- `/healthz`, and the commands `rackdash key`, `rackdash pin` and `rackdash --check`.
+- A new interface with soft raised surfaces: black, white or
+  automatic, dials, bars and fan columns coloured by their value, and one free
+  accent colour. It also fits a phone, and a large window shows it enlarged.
+- One line for the overall state, with the next steps at a tap.
+- Twelve distinct colours for the lines of a graph.
+- Settings in five tabs that need no scrolling on the panel.
+- A fault wakes the resting screen. In the dark hours it shows only a dim red line
+  (`ui.wake_on_fault`).
+- Tests of the installer, and of the page in a real browser at 1280 x 400.
+
+### Removed
+- The twelve themes, the fifteen backdrops and the corner glow. The accent colour in
+  use is kept, a light theme becomes the white surface, and steps of the dial colours
+  that were changed by hand stay as they are.
+- The settings `theme`, `pattern`, `pattern_strength`, `glow_color`, `series`,
+  `chart_fill`, `animate` and `show_vm_cpu`.
+
+### Fixed
+- A damaged settings file is never replaced by standard values. It is kept, and the
+  last good copy takes over. The start no longer writes the file.
+- A setting counts as saved only when it is on the disk, and a change from another
+  device in the meantime is noticed.
+- An incomplete answer is an error, not an empty list.
+- One failed question about the drives no longer empties their list for five minutes.
+- Changing the address of the fan program drops the key stored for the old one.
+- Redirects are refused, so a key stays with the server it was meant for.
+- Stricter checks of every request to the page, shared with corsair-fanctl.
+- An update keeps the port.
+- The README shows how to make a read-only Proxmox key.
+- Private files are written without following links, also when the command line runs
+  as root.
+
 ## [1.9.1]
 
 ### Changed
@@ -318,7 +386,7 @@ Initial release.
 - Per-VM and per-container drill-down with its own dials and hour/day/week
   history, reached by tapping a tile.
 - Twelve global themes, including Bambu (black and yellow) and Flight Deck
-  (the cv.hadife.com palette). A theme sets the palette, accent, both dial
+  (navy, cyan and violet). A theme sets the palette, accent, both dial
   ramps and the chart series colours across every page.
 - Auto-cycle between pages and an idle dim overlay, both optional.
 - `--check` polls both sources once and prints what came back.

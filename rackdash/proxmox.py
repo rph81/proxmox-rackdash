@@ -1,29 +1,28 @@
 """Proxmox VE API client.
 
-Only the read-only endpoints the dashboard needs, over `urllib` so the Pi needs
-nothing from pip.  Authentication is an API token, never a password: a token
-can be scoped to PVEAuditor and revoked on its own, and it needs no ticket
-refresh or CSRF header the way a login session does.
+Only the read-only endpoints the dashboard needs.  Authentication is an API
+token, never a password: a token can be limited to the role PVEAuditor and
+withdrawn on its own.  `transport.py` makes sure that it is sent only to the
+server whose certificate was stored, and never to another address.
 
-Every getter is defensive about missing keys.  Proxmox returns slightly
-different shapes across 7.x/8.x/9.x and between clustered and single nodes, and
-a dashboard must degrade to "unknown" rather than crash the poll loop.
+Shaping is defensive about missing keys: Proxmox returns slightly different
+fields across versions, and a dashboard must show "unknown" rather than stop.
+Fetching is strict: an answer of the wrong kind is an error, not an empty list,
+because an empty list on the screen would claim that there is nothing.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import socket
-import ssl
-import urllib.error
 import urllib.parse
-import urllib.request
+
+from . import transport
+from .sources import SourceError
 
 LOG = logging.getLogger("rackdash.proxmox")
 
 
-class ProxmoxError(RuntimeError):
+class ProxmoxError(SourceError):
     """Raised when the API cannot be reached or refuses the request."""
 
 
@@ -39,18 +38,15 @@ def _as_float(value, fallback=None):
 
 class Proxmox:
     def __init__(self, host: str, token_id: str, token_secret: str,
-                 verify_tls: bool = False, timeout: float = 8.0):
+                 verify_tls: bool = False, timeout: float = 8.0, fingerprint=""):
+        """`fingerprint` is the accepted certificate, or a function returning
+        it, so that a renewed one counts without a restart."""
         self.host = (host or "").rstrip("/")
         self.token_id = token_id or ""
         self.token_secret = token_secret or ""
+        self.verify_tls = verify_tls
         self.timeout = timeout
-        self._context = ssl.create_default_context()
-        if not verify_tls:
-            # PVE ships a self-signed certificate; on a LAN, refusing to talk to
-            # it is not a meaningful security win, so this defaults to off and
-            # is a documented config switch.
-            self._context.check_hostname = False
-            self._context.verify_mode = ssl.CERT_NONE
+        self._fingerprint = fingerprint if callable(fingerprint) else (lambda: fingerprint)
 
     @property
     def configured(self) -> bool:
@@ -58,48 +54,72 @@ class Proxmox:
 
     # -- transport --------------------------------------------------------
 
+    def _identity(self) -> str:
+        """The fingerprint to insist on. Raises unless the server can be
+        recognised, because the key would go to whatever answers."""
+        scheme, host, _port, _path = transport.split_base(self.host)
+        if scheme != "https":
+            if transport.is_loopback_host(host):
+                return ""
+            raise ProxmoxError("The Proxmox address must start with https://. "
+                               "Without encryption the key could be read on the way.")
+        if self.verify_tls:
+            return ""
+        fingerprint = self._fingerprint()
+        if not fingerprint:
+            raise ProxmoxError("The identity of the Proxmox server has not been confirmed yet. "
+                               "On this device run: sudo rackdash pin --renew")
+        return fingerprint
+
     def get(self, path: str, params: dict | None = None):
         if not self.configured:
-            raise ProxmoxError("Proxmox host or API token is not configured")
-        url = f"{self.host}/api2/json{path}"
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        request = urllib.request.Request(url, method="GET")
-        request.add_header("Authorization",
-                           f"PVEAPIToken={self.token_id}={self.token_secret}")
-        request.add_header("Accept", "application/json")
+            raise ProxmoxError("The Proxmox address or its key is not set")
+        query = "?" + urllib.parse.urlencode(params) if params else ""
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout,
-                                        context=self._context) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403):
-                raise ProxmoxError(
-                    "Proxmox rejected the API token (401/403). Check token_id, "
-                    "token_secret and that the token has the PVEAuditor role."
-                ) from exc
-            raise ProxmoxError(f"Proxmox returned HTTP {exc.code} for {path}") from exc
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            if isinstance(reason, ssl.SSLCertVerificationError):
-                raise ProxmoxError(
-                    "TLS certificate rejected. Proxmox uses a self-signed "
-                    "certificate by default; set proxmox.verify_tls to false."
-                ) from exc
-            raise ProxmoxError(f"cannot reach Proxmox at {self.host}: {reason}") from exc
-        except socket.timeout as exc:
-            raise ProxmoxError(f"Proxmox timed out after {self.timeout:g}s") from exc
-        except (ValueError, OSError) as exc:
-            raise ProxmoxError(f"bad response from Proxmox: {exc}") from exc
+            payload = transport.request_json(
+                self.host, f"/api2/json{path}{query}",
+                headers={"Authorization": f"PVEAPIToken={self.token_id}={self.token_secret}"},
+                timeout=self.timeout, verify=self.verify_tls, fingerprint=self._identity())
+        except transport.TransportError as exc:
+            raise ProxmoxError(self._explain(exc)) from exc
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise ProxmoxError("Proxmox sent an unexpected answer")
+        return payload["data"]
 
-        data = payload.get("data") if isinstance(payload, dict) else None
+    def _explain(self, exc: transport.TransportError) -> str:
+        if exc.kind == "status":
+            if exc.status == 401:
+                return ("Proxmox did not accept the key (401). Check the key name and "
+                        "the key in the settings file.")
+            if exc.status == 403:
+                return ("The Proxmox key may not read this (403). It needs the role "
+                        "PVEAuditor on the path /.")
+            return f"Proxmox answered with an error ({exc.status})"
+        if exc.kind == "identity":
+            if self.verify_tls:
+                return f"Proxmox was not contacted: {exc}."
+            return ("The Proxmox server shows a different certificate than the stored one, so "
+                    "the key was not sent. If it was renewed, run: sudo rackdash pin --renew")
+        if exc.kind in ("unreachable", "timeout", "address"):
+            return f"Proxmox cannot be reached: {exc}"
+        return f"Proxmox: {exc}"
+
+    def _list(self, path: str, params: dict | None = None) -> list:
+        data = self.get(path, params)
+        if not isinstance(data, list):
+            raise ProxmoxError("Proxmox sent an unexpected answer")
+        return data
+
+    def _dict(self, path: str) -> dict:
+        data = self.get(path)
+        if not isinstance(data, dict):
+            raise ProxmoxError("Proxmox sent an unexpected answer")
         return data
 
     # -- endpoints --------------------------------------------------------
 
     def nodes(self) -> list:
-        data = self.get("/nodes")
-        return data if isinstance(data, list) else []
+        return self._list("/nodes")
 
     def pick_node(self, preferred: str = "") -> str:
         """Resolve the node name to poll, preferring the configured one."""
@@ -118,49 +138,36 @@ class Proxmox:
         raise ProxmoxError("Proxmox reported no nodes")
 
     def node_status(self, node: str) -> dict:
-        data = self.get(f"/nodes/{urllib.parse.quote(node)}/status")
-        return data if isinstance(data, dict) else {}
+        return self._dict(f"/nodes/{_part(node)}/status")
 
     def node_rrd(self, node: str, timeframe: str = "hour") -> list:
-        data = self.get(f"/nodes/{urllib.parse.quote(node)}/rrddata",
-                        {"timeframe": timeframe, "cf": "AVERAGE"})
-        return data if isinstance(data, list) else []
+        return self._list(f"/nodes/{_part(node)}/rrddata",
+                          {"timeframe": timeframe, "cf": "AVERAGE"})
 
     def storage(self, node: str) -> list:
-        data = self.get(f"/nodes/{urllib.parse.quote(node)}/storage")
-        return data if isinstance(data, list) else []
+        return self._list(f"/nodes/{_part(node)}/storage")
 
     def resources(self) -> list:
-        data = self.get("/cluster/resources")
-        return data if isinstance(data, list) else []
+        return self._list("/cluster/resources")
 
     def tasks(self, node: str, limit: int = 8) -> list:
-        data = self.get(f"/nodes/{urllib.parse.quote(node)}/tasks",
-                        {"limit": limit, "start": 0})
-        return data if isinstance(data, list) else []
+        return self._list(f"/nodes/{_part(node)}/tasks", {"limit": limit, "start": 0})
 
     def disks(self, node: str) -> list:
-        """Physical disks. Needs Sys.Audit, so failure here is not fatal."""
-        try:
-            data = self.get(f"/nodes/{urllib.parse.quote(node)}/disks/list")
-        except ProxmoxError as exc:
-            LOG.debug("disk list unavailable: %s", exc)
-            return []
-        return data if isinstance(data, list) else []
+        """The physical drives."""
+        return self._list(f"/nodes/{_part(node)}/disks/list")
 
     def guest_status(self, node: str, kind: str, vmid: int) -> dict:
         """Live status for one VM or container."""
         if kind not in ("qemu", "lxc"):
             raise ProxmoxError(f"unknown guest type: {kind}")
-        data = self.get(f"/nodes/{urllib.parse.quote(node)}/{kind}/{int(vmid)}/status/current")
-        return data if isinstance(data, dict) else {}
+        return self._dict(f"/nodes/{_part(node)}/{kind}/{int(vmid)}/status/current")
 
     def guest_rrd(self, node: str, kind: str, vmid: int, timeframe: str = "hour") -> list:
         if kind not in ("qemu", "lxc"):
             raise ProxmoxError(f"unknown guest type: {kind}")
-        data = self.get(f"/nodes/{urllib.parse.quote(node)}/{kind}/{int(vmid)}/rrddata",
-                        {"timeframe": timeframe, "cf": "AVERAGE"})
-        return data if isinstance(data, list) else []
+        return self._list(f"/nodes/{_part(node)}/{kind}/{int(vmid)}/rrddata",
+                          {"timeframe": timeframe, "cf": "AVERAGE"})
 
     def netstat(self, node: str) -> list:
         """Cumulative per-guest network counters.
@@ -170,19 +177,15 @@ class Proxmox:
         cumulative, which means consecutive samples can be differenced into a
         live rate and a "top talkers" list.
         """
-        try:
-            data = self.get(f"/nodes/{urllib.parse.quote(node)}/netstat")
-        except ProxmoxError as exc:
-            LOG.debug("netstat unavailable: %s", exc)
-            return []
-        return data if isinstance(data, list) else []
+        return self._list(f"/nodes/{_part(node)}/netstat")
 
     def version(self) -> dict:
-        try:
-            data = self.get("/version")
-        except ProxmoxError:
-            return {}
-        return data if isinstance(data, dict) else {}
+        return self._dict("/version")
+
+
+def _part(name: str) -> str:
+    """A node name as one path segment, whatever characters it contains."""
+    return urllib.parse.quote(name, safe="")
 
 
 # --------------------------------------------------------------------------

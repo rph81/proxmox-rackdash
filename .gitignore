@@ -2,4 +2,5 @@ __pycache__/
 *.pyc
 venv/
 .DS_Store
-tools/devsim-config.json
+tools/devsim-config.json*
+tools/access.json
