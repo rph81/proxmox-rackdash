@@ -162,6 +162,11 @@ Its encrypted address uses port 8444. The trial has its own commands, for exampl
 `sudo rackdash-trial key --new`. It
 reads the same servers, and a manual fan speed set there is real.
 
+**Archive.** Version 1 is no longer developed, and nothing of it is deleted. Its last
+state is the [release 1.9.1](https://github.com/rph81/proxmox-rackdash/releases/tag/v1.9.1)
+and the branch [`v1`](https://github.com/rph81/proxmox-rackdash/tree/v1). All earlier
+releases stay available too.
+
 **Coming from version 1:**
 
 - The installer shows and stores the certificate of your Proxmox server.

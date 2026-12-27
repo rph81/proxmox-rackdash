@@ -43,6 +43,7 @@ A new back end and a new interface. What the pages show can now be relied on.
   automatic, dials, bars and fan columns coloured by their value, and one free
   accent colour. It also fits a phone, and a large window shows it enlarged.
 - One line for the overall state, with the next steps at a tap.
+- Twelve distinct colours for the lines of a graph.
 - Settings in five tabs that need no scrolling on the panel.
 - A fault wakes the resting screen. In the dark hours it shows only a dim red line
   (`ui.wake_on_fault`).
