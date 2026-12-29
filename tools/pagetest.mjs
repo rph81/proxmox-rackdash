@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LAYOUT, TOUCH } from './browser.mjs';
+import { LAYOUT, TOUCH, DIALS } from './browser.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PORT = Number(process.env.PAGETEST_PORT || 8407);
@@ -267,6 +267,7 @@ async function main() {
   check('it stays loaded in the background', await screen.run("[document.querySelectorAll('.ha').length, document.querySelector('.ha').hidden]"), [1, true]);
   check('all well: green, in words', [await screen.run("document.querySelector('.top .dot').className"), await screen.text('.st b')], ['dot ', 'All in order']);
   check('a two-wire fan is shown as one', await screen.has('.fd3 .f:nth-child(3) small', '2-wire fan'));
+  check('a long value stays within the middle of a dial', await screen.run(DIALS), []);
   check('six dials', await screen.run("document.querySelectorAll('.ov .gd').length"), 6);
 
   console.log('settings by hand');
