@@ -3,6 +3,12 @@
 All notable changes to this project are documented here.
 This project follows [semantic versioning](https://semver.org/).
 
+## [2.0.1]
+
+### Fixed
+- A long value such as 100 % no longer runs over the edge of the round middle of a
+  dial.
+
 ## [2.0.0]
 
 A new back end and a new interface. What the pages show can now be relied on.
