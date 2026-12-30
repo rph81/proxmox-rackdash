@@ -244,7 +244,7 @@ def _fan_program(api, **changes):
 
 
 def test_fan_changes():
-    print("fan program: a manual speed ends by itself (R+2, R+7)")
+    print("fan program: a manual speed (R+2, R+7)")
     with folder() as tmp, _fan_program(2) as fan:
         c = Collector(settings_file(tmp, fan=fan.url))
         shot = _poll(c, "fan")
@@ -258,7 +258,19 @@ def test_fan_changes():
         check("kept inside the limits of the fan",
               (c.set_fan(1, {"duty": 0, "seconds": 60})["duty"],
                c.set_fan(1, {"duty": 100, "seconds": 60})["duty"]), (20, 90))
-        for bad in ({"duty": 50}, {"duty": 50, "seconds": 0}, {"duty": 50, "seconds": 14401},
+        for time in ({"permanent": True}, {"keep": True}):
+            refused(f"{time} needs version 2.1", SourceError,
+                    lambda: c.set_fan(1, {"duty": 50, **time}), "2.1")
+        fan.answers["/api/state"]["fans"][0].update(override=True, permanent=True)
+        shot = _poll(c, "fan")["temps"]
+        check("without a time limit since 2.1", (shot["manual"]["no_limit"], shot["fans"][0]["permanent"],
+              shot["fans"][1]["permanent"]), (True, True, False))
+        for time in ({"permanent": True}, {"keep": True}):
+            c.set_fan(1, {"duty": 50, **time})
+            check(f"{time} is passed on", fan.requests[-1][3], {"duty": 50, **time})
+        for bad in ({"duty": 50}, {"duty": 50, "permanent": "yes"},
+                    {"duty": 50, "seconds": 60, "permanent": True},
+                    {"duty": 50, "keep": True, "permanent": True}, {"duty": 50, "seconds": 0}, {"duty": 50, "seconds": 14401},
                     {"duty": "50", "seconds": 60}, {"duty": True, "seconds": 60},
                     {"duty": 50, "seconds": float("nan")}, {"mode": "fixed", "fixed_duty": 50}, {}):
             refused(f"refused: {bad}", ValueError, lambda: c.set_fan(1, bad))

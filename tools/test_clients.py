@@ -39,7 +39,7 @@ def test_redirects():
                     "another address")
             client = fanctl.Fanctl(pve.url, "demo-fan-key", 2.0)
             refused(f"{status} from the fan program", fanctl.FanctlError, client.state, "another address")
-            refused(f"{status} to a change", fanctl.FanctlError, lambda: client.manual(1, 50, 60),
+            refused(f"{status} to a change", fanctl.FanctlError, lambda: client.manual(1, 50, seconds=60),
                     "another address")
         check("the other address was never contacted", other.requests, [])
 
@@ -159,10 +159,10 @@ def test_fan_key_is_encrypted():
             try:
                 client = fanctl.Fanctl(plain.url, "demo-fan-key", pin=lambda: stored["pin"])
                 refused("before the first answer nothing is sent", fanctl.FanctlError,
-                        lambda: client.manual(1, 50, 60), "encrypted address")
+                        lambda: client.manual(1, 50, seconds=60), "encrypted address")
                 client.state()
                 check("ready", client.obstacle(), None)
-                client.manual(1, 50, 60)
+                client.manual(1, 50, seconds=60)
                 check("the key went to the encrypted address only",
                       (safe.saw("demo-fan-key"), plain.saw("demo-fan-key")), (True, False))
                 stored["pin"] = ""
@@ -170,7 +170,7 @@ def test_fan_key_is_encrypted():
                       "pin --fan --renew" in (client.obstacle() or ""))
                 safe.requests.clear()
                 stored["pin"] = "ab" * 32
-                refused("another certificate", fanctl.FanctlError, lambda: client.manual(1, 50, 60))
+                refused("another certificate", fanctl.FanctlError, lambda: client.manual(1, 50, seconds=60))
                 check("did not get the key", safe.saw("demo-fan-key"), False)
                 plain.answers["/api/state"] = {"version": "1.7.1"}
                 client.state()

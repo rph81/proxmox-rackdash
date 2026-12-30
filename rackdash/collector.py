@@ -414,7 +414,7 @@ class Collector:
     # ------------------------------------------------------------------
 
     def set_fan(self, index: int, changes: dict) -> dict:
-        """Give one fan a manual speed for a limited time, or end that."""
+        """Give one fan a manual speed, or end that."""
         wish = fanctl_module.clean_fan_change(changes)
         with self._lock:
             client = self._fanctl
@@ -432,8 +432,11 @@ class Collector:
                 raise fanctl_module.FanctlError(
                     "A manual speed needs version 2 of the fan program, "
                     "which ends it by itself after the chosen time")
+            if "seconds" not in wish and not temps.get("no_limit"):
+                raise fanctl_module.FanctlError(
+                    "A manual speed without a time limit needs version 2.1 of the fan program")
             wish["duty"] = fanctl_module.bound_duty(wish["duty"], fan)
-            client.manual(index, wish["duty"], wish["seconds"])
+            client.manual(index, **wish)
         else:
             if api >= 2:
                 client.end_manual(index)
@@ -577,7 +580,8 @@ class Collector:
         else:
             reason = self._fanctl.obstacle()
         return {"offered": reason is None, "reason": reason,
-                "max_seconds": fanctl_module.MANUAL_MAX_SECONDS}
+                "max_seconds": fanctl_module.MANUAL_MAX_SECONDS,
+                "no_limit": bool(temps.get("no_limit"))}
 
     def _link(self, config: dict) -> dict:
         """The full scale of the network dials."""

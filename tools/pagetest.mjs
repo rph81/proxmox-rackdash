@@ -329,8 +329,8 @@ async function main() {
 
   await screen.show('temps', { fan: 1 });
   await screen.click('.fan .l .sgm button:last-child');
-  check('a manual speed always has an end', [await screen.has('.fan .m .hd small', 'until'), await screen.run(
-    "[...document.querySelectorAll('.fan .m .chs .bt')].map((b) => b.textContent)")], [true, ['30 min', '1 h', '4 h']]);
+  check('a manual speed has an end at first', [await screen.has('.fan .m .hd small', 'until'), await screen.run(
+    "[...document.querySelectorAll('.fan .m .chs .bt')].map((b) => b.textContent)")], [true, ['30 min', '1 h', '4 h', 'No limit']]);
   const fan = async () => (await (await fetch(`${BASE}/api/state`)).json()).temps.fans[0];
   await screen.click('.fan .m .chs .bt');
   const left = await until(async () => { const f = await fan(), rest = f.manual && f.until - Date.now() / 1000; return rest < 1801 && rest; });
@@ -342,8 +342,31 @@ async function main() {
   check('and the end stays', (await fan()).until - Date.now() / 1000 <= left);
   await screen.fits('manual speed');
   await screen.shot('manual');
+  // Every fan has its own time.
+  const lit = (word) => until(() => screen.run(`document.querySelector('.fan .m .chs .cur')?.textContent === '${word}'`));
+  await screen.show('temps', { fan: 2 });
+  await screen.click('.fan .l .sgm button:last-child');
+  await until(async () => (await (await fetch(`${BASE}/api/state`)).json()).temps.fans[1].manual);
+  await screen.click('.fan .m .chs .bt:last-child');
+  const both = async () => (await (await fetch(`${BASE}/api/state`)).json()).temps.fans.slice(0, 2).map((f) => [f.manual_seconds, f.permanent]);
+  check('two fans have two times', [Boolean(await until(async () => (await both())[1][1])), (await both())[0]], [true, [1800, false]]);
+  check('no limit is shown', [Boolean(await lit('No limit')), await screen.has('.fan .m .hd small', 'until you press Curve')], [true, true]);
+  await screen.fits('manual speed without a limit');
+  await screen.shot('manual-no-limit');
+  await screen.click('.fan .l .sgm button:first-child');
+  await until(async () => !(await both())[1][1]);
+  await screen.show('temps', { fan: 1 });
+  check('the first fan still shows its own', Boolean(await lit('30 min')));
   await screen.click('.fan .l .sgm button:first-child');
   check('back to the curve', Boolean(await until(async () => !(await fan()).manual)));
+
+  await simulate({ no_limit: false }, (s) => s.temps.manual.no_limit === false);
+  await sleep(6200);
+  await screen.click('.fan .l .sgm button:last-child');
+  check('a fan program before 2.1: no choice without a limit', Boolean(await until(() => screen.run(
+    "[...document.querySelectorAll('.fan .m .chs .bt')].map((b) => b.textContent).join() === '30 min,1 h,4 h'"))));
+  await screen.click('.fan .l .sgm button:first-child');
+  await until(async () => !(await fan()).manual);
 
   await simulate({ api: 1 }, (s) => s.temps.api === 1);
   await sleep(6200);                                      // a change is held for six seconds

@@ -56,7 +56,7 @@ GIB = 1024 ** 3
 KEY = "devsim-key"
 
 # The switches described above.
-SWITCHES = {"fail": set(), "cut": set(), "stopped": set(), "two_wire": {3}, "api": 2}
+SWITCHES = {"fail": set(), "cut": set(), "stopped": set(), "two_wire": {3}, "api": 2, "no_limit": True}
 STOPPED_SINCE: dict = {}
 
 
@@ -66,6 +66,7 @@ def set_switches(changes: dict) -> dict:
             SWITCHES[name] = set(changes[name])
     if "api" in changes:
         SWITCHES["api"] = int(changes["api"])
+    SWITCHES["no_limit"] = changes.get("no_limit", True) is True
     for index in list(STOPPED_SINCE):
         if index not in SWITCHES["stopped"]:
             del STOPPED_SINCE[index]
@@ -298,7 +299,7 @@ class World:
             self.duties[3] = _curve(self.temps["probe1"], [(25, 35), (35, 50), (45, 80), (55, 100)])
             for index, setting in FAN_SETTINGS.items():
                 manual = OVERRIDES.get(index)
-                if manual and manual["until"] <= time.time():
+                if manual and manual["until"] and manual["until"] <= time.time():
                     OVERRIDES.pop(index)
                     manual = None
                 if index not in self.duties:
@@ -549,9 +550,13 @@ class FakeFanctl(BaseHTTPRequestHandler):
         with WORLD.lock:
             setting = FAN_SETTINGS[index]
             if override:
-                OVERRIDES.pop(index, None)
-                if not body.get("clear"):
-                    OVERRIDES[index] = {"duty": body["duty"], "until": time.time() + body["seconds"]}
+                old = OVERRIDES.pop(index, None)
+                if body.get("keep"):
+                    OVERRIDES[index] = {**old, "duty": body["duty"]}
+                elif not body.get("clear"):
+                    seconds = None if body.get("permanent") else body["seconds"]
+                    OVERRIDES[index] = {"duty": body["duty"], "seconds": seconds,
+                                        "until": time.time() + seconds if seconds else None}
             else:
                 if body.get("mode") in ("curve", "fixed", "off"):
                     setting["mode"] = body["mode"]
@@ -651,6 +656,10 @@ class FakeFanctl(BaseHTTPRequestHandler):
                             "two_wire": index in SWITCHES["two_wire"],
                             "stopped": index in SWITCHES["stopped"], "missing": [],
                             "until": (OVERRIDES.get(index) or {}).get("until")})
+                if SWITCHES["no_limit"]:       # version 2.1 and later
+                    by_hand = OVERRIDES.get(index)
+                    fan.update({"manual_seconds": by_hand and by_hand["seconds"],
+                                "permanent": bool(by_hand) and by_hand["until"] is None})
         self._send(payload)
 
 
