@@ -407,8 +407,8 @@ const REASONS = {
   emergency: 'too hot, so it runs at full speed', stalled: 'stands still although it has power', raised: 'faster, because another fan stands still',
 };
 const MIX = { max: 'the hottest of', avg: 'the average of', min: 'the coolest of' };
-const LASTS = [[1800, '30 min'], [3600, '1 h'], [14400, '4 h']];
-let lasts = 3600;
+const LASTS = [[1800, '30 min'], [3600, '1 h'], [14400, '4 h'], [0, 'No limit']];
+const lasts = new Map();                       // fan: the time chosen last for it
 
 async function changeFan(fan, request, changes) {
   pending = { index: fan.index, changes, until: Date.now() + HOLD_MS };
@@ -428,19 +428,24 @@ export function fanDetail(index) {
   const low = isNumber(first.min_duty) ? first.min_duty : 0;
   let timer = null, held = 0;
   const bound = (duty) => { const f = find() || first; return clamp(Math.round(duty), low, isNumber(f.max_duty) ? Math.max(low, f.max_duty) : 100); };
-  const manual = (duty, seconds, f = find()) => changeFan(f, { duty: bound(duty), seconds },
-    { manual: true, duty: bound(duty), until: now() + seconds });
+  const time = () => lasts.get(index) || 3600;
+  /** For `seconds`, or without a time limit when that is 0. */
+  const manual = (duty, seconds, f = find()) => changeFan(f, { duty: bound(duty), ...(seconds ? { seconds } : { permanent: true }) },
+    { manual: true, duty: bound(duty), until: seconds ? now() + seconds : null, permanent: !seconds, manual_seconds: seconds || null });
+  /** Another speed; the end stays what it is. A fan program before 2.1 is told the time that is left. */
+  const turn = (duty, f) => changeFan(f, { duty: bound(duty), ...(temps().manual?.no_limit ? { keep: true } : { seconds: clamp(Math.round((f.until || now() + time()) - now()), 60, 14400) }) },
+    { manual: true, duty: bound(duty), until: f.until, permanent: f.permanent, manual_seconds: f.manual_seconds });
   const d = dial({ size: 158, label: `Speed of ${first.name} in per cent`, low, onturn(value, done) {
-    // Sent while turning, but not for every pixel. The time that is left stays.
+    // Sent while turning, but not for every pixel. The end stays what it is.
     held = Date.now(); clearTimeout(timer);
-    const send = () => { const f = find(); if (f?.manual) manual(value, clamp(Math.round((f.until || now() + lasts) - now()), 60, 14400), f); };
+    const send = () => { const f = find(); if (f?.manual) turn(value, f); };
     if (done) send(); else timer = setTimeout(send, 250);
   } });
   const mode = segment([['curve', 'Curve'], ['manual', 'Manual']], 'curve', (v) => {
     const f = find();
-    if (v === 'curve') changeFan(f, { mode: 'curve' }, { manual: false, until: null, mode: 'curve', reason: 'curve' });
+    if (v === 'curve') changeFan(f, { mode: 'curve' }, { manual: false, until: null, permanent: false, manual_seconds: null, mode: 'curve', reason: 'curve' });
     // From the present speed, so that the fan never lurches.
-    else manual(isNumber(f.duty) ? f.duty : 50, lasts, f);
+    else manual(isNumber(f.duty) ? f.duty : 50, time(), f);
   }, 'Mode');
   const curve = curveEditor({ label: `Curve of ${first.name}` }), title = h('span'), why = h('small'), foot = h('div', { class: 'chs' });
   const range = rangeButton(), tNow = h('small'), sNow = h('small'), sName = h('span'), group = chartGroup();
@@ -486,14 +491,16 @@ export function fanDetail(index) {
     curve.update({ points: f.curve || [], now: [f.control_temp, f.duty], limit: f.full_from, editable: false });
     put(title, f.manual ? 'Manual speed' : f.mode === 'curve' ? 'Curve' : f.mode === 'fixed' ? 'Fixed speed' : 'Not controlled');
     const names = f.sensor_labels.map((l) => sensorName(l, 20)), follows = names.length > 1 ? `follows ${MIX[f.mix] || ''} ${names.length} sensors` : names[0] ? `follows ${names[0]}` : '';
-    put(why, f.manual && f.until ? `until ${clock(new Date(f.until * 1000), is24())}` : stopped ? REASONS.stalled : f.missing.length ? `${f.missing.join(', ')} is missing` : f.reason === 'curve' ? follows : REASONS[f.reason] || '');
+    put(why, f.manual && f.permanent ? 'until you press Curve' : f.manual && f.until ? `until ${clock(new Date(f.until * 1000), is24())}` : stopped ? REASONS.stalled : f.missing.length ? `${f.missing.join(', ')} is missing` : f.reason === 'curve' ? follows : REASONS[f.reason] || '');
     why.classList.toggle('cb', stopped || f.missing.length > 0 || f.reason === 'emergency');
-    const want = f.manual ? `manual ${lasts}` : `curve ${offered.reason} ${f.full_from} ${f.min_duty}`;
+    const chosen = f.permanent ? 0 : f.manual_seconds ?? time();
+    const want = f.manual ? `manual ${chosen} ${offered.no_limit}` : `curve ${offered.reason} ${f.full_from} ${f.min_duty}`;
     if (want !== footer) {
       footer = want;
-      foot.replaceChildren(...(f.manual ? [h('small', null, 'Back to the curve after'), ...LASTS.map(([seconds, name]) => button(name, () => {
-        lasts = seconds; manual(find().duty, seconds);
-      }, { class: seconds === lasts ? 'cur' : '' }))]
+      foot.replaceChildren(...(f.manual ? [h('small', null, 'Manual for'), ...LASTS.filter(([seconds]) => seconds || offered.no_limit).map(([seconds, name]) => button(name, () => {
+        if (seconds) lasts.set(index, seconds);  // "No limit" is never the start of the next manual speed
+        manual(find().duty, seconds);
+      }, { class: seconds === chosen ? 'cur' : '', 'aria-pressed': String(seconds === chosen) }))]
         : [h('small', null, offered.offered ? [isNumber(f.full_from) ? `Full speed from ${Math.round(f.full_from)}°` : '', low ? `never below ${Math.round(low)} %` : ''].filter(Boolean).join(' · ')
           : `${offered.reason || 'A manual speed is not possible now'}.`)]));
     }

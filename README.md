@@ -261,10 +261,11 @@ not by sample, so sources with different steps share one axis.
 ### A manual fan speed
 
 With corsair-fanctl 2, a fan's view offers a manual speed for **30 min**, **1 h**
-or **4 h**. It starts at the speed the fan has at that moment, so it never
+or **4 h**, and since its version 2.1 also with **No limit**. Each fan has its own
+time. It starts at the speed the fan has at that moment, so it never
 lurches, and the dial changes it within the fan's own limits, by finger or with the
 arrow keys. When the time is
-over the fan follows its curve again by itself; **Curve** ends it earlier.
+over the fan follows its curve again by itself; **Curve** ends it at any moment.
 
 This needs the key of the fan program, stored with RackDash:
 `sudo ./install.sh --fan-key-file FILE`, and its
@@ -505,7 +506,7 @@ Another name, for example behind a reverse proxy, belongs in
 | `GET` | `/api/config` | The settings with their `revision` |
 | `GET` | `/healthz` | 200 while the program itself works, otherwise 503 with the reason |
 | `PUT` | `/api/config` 🔑 | Change settings. With `revision`, an older one is answered with 409 |
-| `POST` | `/api/fan/<n>` 🔑 | `{"duty": 60, "seconds": 1800}` for a manual speed, `{"mode": "curve"}` to end it |
+| `POST` | `/api/fan/<n>` 🔑 | `{"duty": 60, "seconds": 1800}` for a manual speed, `"permanent": true` instead of a time for no limit, `"keep": true` to change only the speed; `{"mode": "curve"}` to end it |
 | `POST` | `/api/refresh` 🔑 | Ask every source now |
 | `POST` | `/api/unlock`, `/api/lock` | Exchange the key for a session, and end it |
 

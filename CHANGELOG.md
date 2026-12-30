@@ -3,6 +3,15 @@
 All notable changes to this project are documented here.
 This project follows [semantic versioning](https://semver.org/).
 
+## [2.1.0]
+
+### Added
+- A manual fan speed can have **no limit**: it lasts until you press Curve. This
+  needs corsair-fanctl 2.1; with an earlier version the choice is not shown.
+
+### Fixed
+- Each fan has its own time for a manual speed.
+
 ## [2.0.1]
 
 ### Fixed

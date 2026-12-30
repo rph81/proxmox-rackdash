@@ -86,9 +86,10 @@ class Fanctl:
             raise FanctlError("The fan program sent an unexpected answer")
         return samples
 
-    def manual(self, index: int, duty: int, seconds: int):
-        """Run one fan at `duty` percent; its curve resumes after `seconds`."""
-        return self._change(f"/api/fan/{int(index)}/override", {"duty": duty, "seconds": seconds})
+    def manual(self, index: int, duty: int, **time):
+        """Run one fan at `duty` percent, with one of: `seconds` until its curve resumes,
+        `permanent` for no time limit, `keep` to leave the end as it is."""
+        return self._change(f"/api/fan/{int(index)}/override", {"duty": duty, **time})
 
     def end_manual(self, index: int):
         return self._change(f"/api/fan/{int(index)}/override", {"clear": True})
@@ -180,11 +181,12 @@ class Fanctl:
 # --------------------------------------------------------------------------
 
 def clean_fan_change(changes) -> dict:
-    """What a request may ask of a fan: a manual speed with an end, or the curve.
+    """What a request may ask of a fan: a manual speed, or the curve.
 
     Everything else about a fan (sensors, curve, limits) stays with the fan
-    program.  A manual speed without an end is refused: version 1 left fans at
-    a fixed speed until someone remembered them.
+    program.  How long a manual speed lasts must be said in so many words, so
+    that a forgotten time never leaves a fan at a fixed speed: `seconds`,
+    `permanent` (no time limit) or `keep` (the end stays what it is).
     """
     if not isinstance(changes, dict):
         raise ValueError("a fan change must be an object")
@@ -193,12 +195,18 @@ def clean_fan_change(changes) -> dict:
     duty, seconds = changes.get("duty"), changes.get("seconds")
     if not _is_number(duty):
         raise ValueError("duty must be a number")
+    duty_given = {"duty": int(round(max(0.0, min(100.0, float(duty)))))}
+    said = [name for name in ("permanent", "keep") if changes.get(name) is True]
+    if len(said) + (seconds is not None) != 1:
+        raise ValueError("say how long the manual speed lasts: seconds, permanent or keep")
+    if said:
+        return {**duty_given, said[0]: True}
     if not _is_number(seconds):
-        raise ValueError("a manual speed needs an end: seconds must be a number")
+        raise ValueError("seconds must be a number")
     if not MANUAL_MIN_SECONDS <= seconds <= MANUAL_MAX_SECONDS:
         raise ValueError("seconds must be between "
                          f"{MANUAL_MIN_SECONDS} and {MANUAL_MAX_SECONDS}")
-    return {"duty": int(round(max(0.0, min(100.0, float(duty))))), "seconds": int(seconds)}
+    return {**duty_given, "seconds": int(seconds)}
 
 
 def bound_duty(duty: int, fan: dict) -> int:
@@ -342,6 +350,9 @@ def shape(state: dict, source: str = "fanctl-selected",
             "missing": _missing_names(snapshot.get("missing")),
             "manual": bool(snapshot.get("override")),
             "until": until if _is_number(until) else None,
+            "permanent": snapshot.get("permanent") is True,
+            "manual_seconds": (snapshot["manual_seconds"]
+                               if _is_number(snapshot.get("manual_seconds")) else None),
             "type": hardware.get("type") or "",
             "rpm": snapshot.get("rpm"),
             "duty": snapshot.get("duty"),
@@ -365,6 +376,8 @@ def shape(state: dict, source: str = "fanctl-selected",
     api = api_number(state)
     return {
         "api": api,
+        # Since version 2.1 a manual speed can also have no time limit.
+        "no_limit": any("permanent" in fan for fan in live.values()),
         "notice": (f"The fan program uses a newer exchange format ({state['api']}) than this "
                    "program knows. Values are shown, changes are switched off."
                    if api > KNOWN_API else None),
